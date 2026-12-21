@@ -3,9 +3,10 @@
 Two builds from the same dump must give byte-identical output. Then a player's build can be compared with a
 known-good one, and a bug can't hide in a build difference.
 
-    python3 localbuild/repro/repro.py twice --a DIR --b DIR [--include GLOB] [--ignore GLOB] -- BUILD COMMAND with {work}
-    python3 localbuild/repro/repro.py compare A B [--include GLOB] [--ignore GLOB] [--json FILE]
-    python3 localbuild/repro/repro.py fingerprint DIR [--include GLOB] [--ignore GLOB] [--out FILE]
+    python3 localbuild/repro/repro.py twice --a DIR --b DIR [FILTERS] [--json FILE] -- BUILD COMMAND with {work}
+    python3 localbuild/repro/repro.py compare A B [FILTERS] [--json FILE]
+    python3 localbuild/repro/repro.py fingerprint DIR [FILTERS] [--out FILE]
+    FILTERS: [--include GLOB] [--ignore GLOB] [--require GLOB] [--allow-empty]
 
 | Command | What |
 |---|---|
@@ -15,8 +16,19 @@ known-good one, and a bug can't hide in a build difference.
 
 `--include` limits the comparison to matching paths and `--ignore` leaves paths out: the build system's own files
 (CMake caches, Ninja logs, object paths) and caches keyed by absolute paths. Globs use `/`, and `**` spans folders.
+`--require` names an output that must exist: each one must match a compared path on both sides (and in the folder
+`fingerprint` reads). With more than one `--include`, at least one `--require` is needed (exit 2 otherwise), so a
+mistyped pattern or an output missing from both builds can't hide behind the other patterns: a build that makes its
+level but not its library on either side passes a plain comparison, and fails `--require 'project/bin/*.so'`.
+
+A selection of no files fails: two empty folders, a `twice` whose builds make only their folders, or a mistyped
+`--include` (`*.gbl` for `*.glb`) prove nothing. `--allow-empty` accepts it where that is intended. `fingerprint`
+writes nothing when its selection is empty or a required output is missing.
+
 The folder roots are never printed; the output names files inside them only. The last line is `REPRO SAME <n> files`
-or `REPRO DIFFERS <k> of <n>` (exit 0 or 1; 2 on bad usage).
+or `REPRO DIFFERS <k> of <n>`, `REPRO MISSING <k> of <n> required outputs` (each listed above it) or `REPRO EMPTY`
+(exit 0 for the first, 1 for the others; 2 on bad usage). `--json` writes `loom.repro-result/2`: `pass`, `files`,
+`missing` and `differences`.
 
 **A fingerprint is never committed.** Its hashes come from the player's game, so it defaults to
 `local/repro-fingerprint.json`, and a path git tracks, or one inside a work tree that git doesn't ignore, is refused.
@@ -31,8 +43,11 @@ lift and godot-cpp to fixed names (`-ffile-prefix-map`), so the library holds no
 ## Checks
 
 - `python3 -m unittest discover -s localbuild/repro`: a fake build that is deterministic, leaks its folder, or stamps
-  a value per run; differing lift functions, extra files, fingerprints, and the git refusal.
+  a value per run; differing lift functions, extra files, fingerprints, and the git refusal; empty folders, builds
+  that make nothing, a mistyped `--include`, several includes without `--require`, a library missing on both sides
+  (folders and fingerprints) and an empty fingerprint.
 - The flake's `repro` check ([`test/weft_twice.sh`](test/weft_twice.sh)): [Weft](../../samples/weft) built twice from
-  one synthetic disc. `derived/` and `project/` must be byte-identical; derive's own records are left out: its cache
+  one synthetic disc. `derived/` and `project/` must be byte-identical, and the level and the installed library must
+exist; derive's own records are left out: its cache
   (`derived/.derive-hashes.json`) is keyed by absolute paths, and each step's `.derive.json` holds when it ran and for
   how long. With gdext's path maps removed it fails with "a path leak".

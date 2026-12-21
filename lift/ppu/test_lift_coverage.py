@@ -130,6 +130,63 @@ class LiftCoverageTest(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("AUDIT MISMATCH gap", out)
 
+    AUDIT_LOGS = {"match": "executable words decoded: 80\nGAP targets (outside any functions.json entry): 8\n"
+                           "MID-FUNC targets (split candidates, inside an entry but != start): 5\n",
+                  "mismatch": "executable words decoded: 99999\nGAP targets (outside any functions.json entry): 8\n"
+                              "MID-FUNC targets (split candidates, inside an entry but != start): 5\n",
+                  "empty": ""}
+
+    def status_cases(self, folder, *extra):
+        """Run each audit log with a passing baseline; write NAME.json and cases.json (exit code and last line)."""
+        os.makedirs(folder, exist_ok=True)
+        ok = self.baseline(max={"gap fixup:direct": 1, "mid cross:missing": 1}, min={"lifted functions": 5})
+        cases = []
+        for name, text in self.AUDIT_LOGS.items():
+            log = os.path.join(self.dir, name + ".log")
+            with open(log, "w") as f:
+                f.write(text)
+            rc, out = self.run_tool("--baseline", ok, "--audit-log", log, "--json", os.path.join(folder, name + ".json"),
+                                    *extra)
+            cases.append({"name": name, "rc": rc, "last": out.splitlines()[-1], "out": out})
+        with open(os.path.join(folder, "cases.json"), "w") as f:
+            json.dump([{k: c[k] for k in ("name", "rc", "last")} for c in cases], f)
+        return cases
+
+    def test_audit_verdicts_agree(self):
+        # An engineering review: with a passing baseline, mismatched totals exited 1 but printed LIFT-COVERAGE OK last
+        # and saved an empty gate.failures (the status dock showed pass), and an empty audit log passed.
+        folder = os.path.join(self.dir, "cases")
+        want = {"match": (0, "LIFT-COVERAGE OK", []),
+                "mismatch": (1, "LIFT-COVERAGE FAIL audit words: audit 99999, here 80",
+                             ["audit words: audit 99999, here 80"]),
+                "empty": (1, "LIFT-COVERAGE FAIL audit words: missing from the audit log (and 2 more)",
+                          ["audit words: missing from the audit log", "audit gap: missing from the audit log",
+                           "audit mid: missing from the audit log"])}
+        for case in self.status_cases(folder):
+            rc, last, failures = want[case["name"]]
+            with open(os.path.join(folder, case["name"] + ".json")) as f:
+                gate = json.load(f)["gate"]
+            self.assertEqual((case["rc"], case["last"], gate["failures"]), (rc, last, failures), case["out"])
+            self.assertEqual(case["rc"] == 0, case["last"] == "LIFT-COVERAGE OK")
+            self.assertEqual(case["rc"] == 0, gate["failures"] == [])
+        self.assertIn("AUDIT INCOMPLETE mid: the audit log has no mid total", case["out"])
+
+    def test_audit_alone_gives_a_verdict(self):
+        out_json = os.path.join(self.dir, "audit-only.json")
+        for name, rc_want in (("match", 0), ("empty", 1)):
+            log = os.path.join(self.dir, name + ".log")
+            with open(log, "w") as f:
+                f.write(self.AUDIT_LOGS[name])
+            rc, out = self.run_tool("--audit-log", log, "--json", out_json)
+            with open(out_json) as f:
+                failures = json.load(f)["gate"]["failures"]
+            self.assertEqual((rc, out.splitlines()[-1].split()[:2], len(failures)),
+                             (rc_want, ["LIFT-COVERAGE", "OK" if rc_want == 0 else "FAIL"], 3 * rc_want), out)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc, _ = self.run_tool("--audit-log", os.path.join(self.dir, "no-such.log"))
+        self.assertEqual(rc, 2)
+
     def baseline(self, **sides):
         path = os.path.join(self.dir, "baseline.json")
         with open(path, "w") as f:
@@ -147,6 +204,8 @@ class LiftCoverageTest(unittest.TestCase):
         self.assertEqual((c["gap"], c["mid"], c["gap fixup:direct"], c["mid cross:missing"]), (8, 5, 1, 1))
         self.assertEqual((c["markers code"], c["markers data-in-text"], c["string ops"]), (1, 1, 1))
         self.assertEqual((c["table entries"], c["lifted functions"]), (5, 5))
+        # The no-label same-function branch (F3 to F3) stays intra, counted apart as unverified; nothing is unresolved.
+        self.assertEqual((c["mid intra"], c["mid intra unverified"], c["unresolved"], c["mid unresolved"]), (1, 1, 0, 0))
         self.assertNotIn("gate", doc)                     # no baseline, no gate result
 
     def test_gate(self):
@@ -193,6 +252,204 @@ class LiftCoverageTest(unittest.TestCase):
         os.makedirs(self.recomp)
         rc, _ = self.run_tool()
         self.assertEqual(rc, 2)
+
+
+A, B, C = 0x10000, 0x10020, 0x10050
+OWN_FUNCS = [(A, 0x10020), (B, 0x10040), (C, 0x10070)]
+OWN_END = 0x10080
+BCTR = 0x4E800420
+LABEL_30 = "loc_00010030:"
+SWITCH = ("    switch ((uint32_t)ctx->ctr) { case 0x00010010u: goto loc_00010010; case 0x00010014u: goto loc_00010014;"
+          " default: ps3_indirect_call(ctx); return; } return;")
+STRICT = {"max": {"mid cross:missing": 0, "gap fixup:direct": 0}}
+
+
+class LabelOwnershipTest(unittest.TestCase):
+    """Who owns a label decides whether a branch to it is local. A is [0x10000, 0x10020), B [0x10020, 0x10040) and
+    C [0x10050, 0x10070); A emits loc_00010030, which extends A through 0x10033 into B's listed range, so 0x10030 is a
+    MID-FUNC target of B. Only starts are callable unless a case adds an entry."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="lift-coverage-owners.")
+        self.tools = os.path.join(self.dir, "tools")
+        write_fake_disasm(self.tools)
+        self.n = 0
+
+    def tearDown(self):
+        shutil.rmtree(self.dir)
+        sys.modules.pop("ppu_disasm", None)
+
+    def run_case(self, branches=(), bodies=None, entries=(), words=None, baseline=None):
+        """branches: [(src, dst, link)]. Returns (exit code, output, counts, lists {name: [addr]}, edges {src: row})."""
+        self.n += 1
+        case = os.path.join(self.dir, f"case{self.n}")
+        w = dict(words or {})
+        for src, dst, link in branches:
+            w[src] = b_to(src, dst, link)
+        text = b"".join(struct.pack(">I", w.get(a, 0)) for a in range(A, OWN_END, 4))
+        os.makedirs(case)
+        elf = os.path.join(case, "synth.elf")
+        make_elf(elf, [(A, text, PF_R | PF_X)])
+        funcs = os.path.join(case, "functions.json")
+        with open(funcs, "w") as f:
+            json.dump([{"start": hex(s), "end": hex(e)} for s, e in OWN_FUNCS], f)
+        if bodies is None:
+            bodies = {A: [LABEL_30, "    return;"], B: ["    return;"], C: ["    return;"]}
+        bodies = dict(bodies)
+        table = [(a, f"func_{a:08X}") for a in (A, B, C)]
+        for a in entries:                            # a real wrapper: a table entry and a body
+            table.append((a, f"func_{a:08X}"))
+            bodies.setdefault(a, ["    func_00010020(ctx);"])
+        recomp = os.path.join(case, "recomp")
+        write_lift(recomp, table, bodies)
+        lists = os.path.join(case, "lists")
+        out_json = os.path.join(case, "coverage.json")
+        argv = ["--elf", elf, "--functions", funcs, "--recomp-dir", recomp, "--code-end", hex(OWN_END),
+                "--toc", hex(TOC), "--lifter-tools", self.tools, "--lists", lists, "--json", out_json]
+        if baseline is not None:
+            path = os.path.join(case, "baseline.json")
+            with open(path, "w") as f:
+                json.dump(dict({"schema": "loom.lift-baseline/1"}, **baseline), f)
+            argv += ["--baseline", path]
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = lift_coverage.main(argv)
+        with open(out_json) as f:
+            doc = json.load(f)
+        found = {}
+        for name in os.listdir(lists):
+            with open(os.path.join(lists, name)) as f:
+                found[name[:-4]] = f.read()
+        edges = {}
+        for line in found.pop("edges", "").splitlines():
+            row = line.split()
+            edges[int(row[1], 16)] = row
+        found = {k: [int(x, 16) for x in v.split()] for k, v in found.items()}
+        self.assertEqual(doc.get("classifier"), "label-ownership/1")
+        return rc, buf.getvalue(), doc["counts"], found, edges
+
+    def test_row1_label_owned_by_the_source_is_local(self):
+        rc, out, c, lists, edges = self.run_case([(0x10004, 0x10030, False)], baseline=STRICT)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(lists.get("mid_intra"), [0x10030], out)
+        self.assertEqual(edges[0x10004][4], "intra:label")
+        self.assertEqual((c["mid cross:missing"], c["mid intra unverified"], c["unresolved"]), (0, 0, 0))
+
+    def test_row2_tail_jump_without_a_label_is_missing_until_a_wrapper(self):
+        rc, out, c, lists, edges = self.run_case([(0x10054, 0x10030, False)], baseline=STRICT)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(lists.get("mid_cross_missing"), [0x10030], out)
+        self.assertEqual(edges[0x10054][4], "cross:missing")
+        rc, out, c, lists, edges = self.run_case([(0x10054, 0x10030, False)], entries=[0x10030], baseline=STRICT)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(lists.get("mid_cross_lifted"), [0x10030], out)
+
+    def test_row3_every_edge_is_classified(self):
+        rc, out, c, lists, edges = self.run_case([(0x10004, 0x10030, False), (0x10054, 0x10030, False)])
+        self.assertEqual((c["mid"], lists.get("mid_cross_missing")), (1, [0x10030]), out)
+        self.assertEqual((edges[0x10004][4], edges[0x10054][4]), ("intra:label", "cross:missing"))
+        self.assertIn("intra:label 1", out)
+        self.assertIn("cross:missing 1", out)
+
+    def test_row4_overlapping_source_is_ambiguous(self):
+        rc, out, c, lists, edges = self.run_case([(0x10024, 0x10030, False)], baseline=STRICT)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(lists.get("mid_unresolved"), [0x10030], out)
+        self.assertEqual(edges[0x10024][4:], ["ambiguous:owner", "S=00010000,00010020", "L=00010000",
+                                              "T=00010000,00010020"])
+        self.assertEqual(c["unresolved"], 1)
+        self.assertIn("GATE FAIL unresolved: 1 > max 0", out)          # implied by the mid cross:missing bound
+        both = {A: [LABEL_30, "    return;"], B: [LABEL_30, "    return;"], C: ["    return;"]}
+        rc, out, c, lists, edges = self.run_case([(0x10024, 0x10030, False)], bodies=both, baseline=STRICT)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(lists.get("mid_intra"), [0x10030], out)
+        self.assertEqual(edges[0x10024][4:6], ["intra:label", "S=00010000,00010020"])
+        self.assertEqual(edges[0x10024][6], "L=00010000,00010020")       # the shared label stays visible
+        self.assertEqual((c["labels"], c["labels shared"], c["unresolved"]), (1, 1, 0))
+
+    def test_row5_without_the_extension_a_label_in_b_does_not_rescue_it(self):
+        plain = {A: ["    return;"], B: ["    return;"], C: ["    return;"]}
+        rc, out, c, lists, edges = self.run_case([(0x10004, 0x10030, False)], bodies=plain, baseline=STRICT)
+        self.assertEqual((rc, lists.get("mid_cross_missing")), (1, [0x10030]), out)
+        in_b = {A: ["    return;"], B: [LABEL_30, "    return;"], C: ["    return;"]}
+        rc, out, c, lists, edges = self.run_case([(0x10004, 0x10030, False)], bodies=in_b, baseline=STRICT)
+        self.assertEqual((rc, lists.get("mid_cross_missing")), (1, [0x10030]), out)
+        self.assertEqual(edges[0x10004][4], "cross:missing")
+
+    LABELLED_GAP = {A: [LABEL_30, "    return;"], B: ["loc_00010044:", "    return;"], C: ["    return;"]}
+
+    def gap_label_counts(self, c):
+        return tuple(c[k] for k in ("gap label cross:missing", "gap label unresolved", "gap label intra unverified"))
+
+    def test_gap_label_from_unlifted_code_stays_lifted(self):
+        # B emits loc_00010044 in the gap [0x10040, 0x10050); the only source is gap code outside every extent.
+        rc, out, c, lists, edges = self.run_case([(0x1004C, 0x10044, False)], bodies=self.LABELLED_GAP,
+                                                 baseline=STRICT)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(lists.get("gap_lifted_label"), [0x10044], out)
+        self.assertNotIn("gap_unreachable_dead-block", lists, out)
+        self.assertEqual(edges[0x1004C][4], "gap-source")
+        self.assertEqual(self.gap_label_counts(c), (0, 0, 0))
+
+    def test_gap_label_from_another_body_stays_lifted_and_is_counted(self):
+        rc, out, c, lists, edges = self.run_case([(0x10054, 0x10044, False)], bodies=self.LABELLED_GAP,
+                                                 baseline=STRICT)
+        self.assertEqual(rc, 0, out)                     # a new visible count, not implied by STRICT
+        self.assertEqual(lists.get("gap_lifted_label"), [0x10044], out)
+        self.assertNotIn("gap_fixup_direct", lists, out)
+        self.assertEqual(lists.get("gap_label_cross_missing"), [0x10044], out)
+        self.assertEqual(edges[0x10054][4:], ["cross:missing", "S=00010050", "L=00010020", "T=00010020"])
+        self.assertEqual(self.gap_label_counts(c), (1, 0, 0))
+        self.assertEqual(c["unresolved"], 0)
+        self.assertIn("labelled GAP targets by their edges: cross:missing 1, unresolved 0, intra unverified 0", out)
+        named = {"max": dict(STRICT["max"], **{"gap label cross:missing": 0})}
+        rc, out, c, lists, edges = self.run_case([(0x10054, 0x10044, False)], bodies=self.LABELLED_GAP,
+                                                 baseline=named)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("GATE FAIL gap label cross:missing: 1 > max 0", out)
+
+    def test_gap_label_from_its_own_body_is_unchanged(self):
+        # 0x10034 is in B only (A's extension ends at 0x10033), and B emitted the label.
+        rc, out, c, lists, edges = self.run_case([(0x10034, 0x10044, False)], bodies=self.LABELLED_GAP,
+                                                 baseline=STRICT)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(lists.get("gap_lifted_label"), [0x10044], out)
+        self.assertEqual(edges[0x10034][4], "intra:label")
+        self.assertEqual(self.gap_label_counts(c), (0, 0, 0))
+
+    def test_row6_jump_table_cases(self):
+        cases = {A: [SWITCH, "loc_00010010:", "    return;", "loc_00010014:", "    return;"], B: ["    return;"],
+                 C: ["    return;"]}
+        rc, out, c, lists, edges = self.run_case(bodies=cases, words={0x10008: BCTR}, baseline=STRICT)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((c["branch targets"], c["mid"], c["gap"]), (0, 0, 0))      # no invented direct edges
+        self.assertEqual((c["jump-table cases"], c["jump-table cases unlabelled"], c["indirect jumps unknown"]),
+                         (2, 0, 0))
+        cases[A] = [SWITCH, "loc_00010010:", "    return;"]                          # planted: one case label gone
+        rc, out, c, lists, edges = self.run_case(bodies=cases, words={0x10008: BCTR}, baseline=STRICT)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(c["jump-table cases unlabelled"], 1)
+        self.assertIn("GATE FAIL jump-table cases unlabelled: 1 > max 0", out)
+        cases[A] = ["loc_00010010:", "    return;", "loc_00010014:", "    return;"]  # no case evidence at all
+        rc, out, c, lists, edges = self.run_case(bodies=cases, words={0x10008: BCTR}, baseline=STRICT)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((c["jump-table cases"], c["indirect jumps unknown"], c["branch targets"]), (0, 1, 0))
+        self.assertIn("indirect jumps without case evidence (unknown): 1", out)
+
+    def test_row7_a_call_needs_an_entry(self):
+        rc, out, c, lists, edges = self.run_case([(0x10004, 0x10030, True)], baseline=STRICT)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(lists.get("mid_unresolved"), [0x10030], out)
+        self.assertEqual(edges[0x10004][4], "call:unverified")
+        rc, out, c, lists, edges = self.run_case([(0x10004, 0x10030, True)], entries=[0x10030], baseline=STRICT)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(lists.get("mid_cross_lifted"), [0x10030], out)
+
+    def test_baseline_may_bound_the_new_counts(self):
+        rc, out, c, lists, edges = self.run_case([(0x10024, 0x10030, False)],
+                                                 baseline={"max": {"mid cross:missing": 0, "unresolved": 1}})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("gate ok   unresolved: 1 <= max 1", out)
 
 
 class RealLift(unittest.TestCase):
@@ -252,4 +509,14 @@ class RealLift(unittest.TestCase):
         self.assertIn("GATE FAIL lifted functions: 7 < min 8", out)
 
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:2] == ["--status-cases"] and len(sys.argv) == 3:
+        # For port_kit's status check: the audit cases' reports, exit codes and last lines, written to a folder.
+        case = LiftCoverageTest("test_audit_verdicts_agree")
+        case.setUp()
+        try:
+            for c in case.status_cases(sys.argv[2]):
+                print(f"{c['name']}: exit {c['rc']}, {c['last']}")
+        finally:
+            case.tearDown()
+    else:
+        unittest.main()

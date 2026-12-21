@@ -18,6 +18,8 @@ The spec is JSON:
       ]
     }
 
+A region fails when its changed fraction or mean luminance difference is above a limit; the exact values are
+compared (one changed pixel fails a zero limit at any size) and report.json keeps them unrounded.
 Luminance uses Rec. 709 weights on the stored 0-255 values scaled to 0-1, without linearising. Alpha is ignored.
 Output: report.json and report.md in --out (default: next to the spec). Exit status 0 when every pair passes,
 1 when any region fails its limits, 2 on bad input (missing images, size mismatch, invalid spec).
@@ -82,8 +84,8 @@ def load_spec(path):
     return spec
 
 
-def region_pixels(region, width, height):
-    """Yield pixel indices inside the region's rectangle and mask."""
+def region_rows(region, width, height):
+    """Yield (y, columns) for each row of the region's rectangle, columns being those its mask selects."""
     x0, y0, w, h = region.get("rect") or [0, 0, width, height]
     if x0 + w > width or y0 + h > height:
         raise SpecError(f"region {region['name']} lies outside the {width}x{height} image")
@@ -96,34 +98,43 @@ def region_pixels(region, width, height):
         if (mask.width, mask.height) != (width, height):
             raise SpecError(f"region {region['name']}: mask size differs from the images")
     for y in range(y0, y0 + h):
-        for x in range(x0, x0 + w):
-            i = y * width + x
-            if mask is None or any(mask.rgb[3 * i:3 * i + 3]):
-                yield i
+        if mask is None:
+            yield y, range(x0, x0 + w)
+        else:
+            m, base = mask.rgb, 3 * y * width
+            yield y, [x for x in range(x0, x0 + w) if any(m[base + 3 * x:base + 3 * x + 3])]
 
 
 def measure(ref, cand, region, threshold):
     count = changed = 0
     luma_sum = luma_max = 0.0
-    a, b = ref.rgb, cand.rgb
-    for i in region_pixels(region, ref.width, ref.height):
-        j = 3 * i
-        d = (abs(a[j] - b[j]), abs(a[j + 1] - b[j + 1]), abs(a[j + 2] - b[j + 2]))
-        count += 1
-        if max(d) > threshold:
-            changed += 1
-        luma = abs(sum(w * (a[j + k] - b[j + k]) for k, w in enumerate(WEIGHTS))) / 255
-        luma_sum += luma
-        luma_max = max(luma_max, luma)
+    a, b, width = ref.rgb, cand.rgb, ref.width
+    for y, columns in region_rows(region, width, ref.height):
+        if not columns:
+            continue
+        count += len(columns)
+        lo, hi = 3 * (y * width + columns[0]), 3 * (y * width + columns[-1] + 1)
+        if a[lo:hi] == b[lo:hi]:
+            continue  # identical pixels add nothing to the changed count or the luminance sums
+        for x in columns:
+            j = 3 * (y * width + x)
+            d = (abs(a[j] - b[j]), abs(a[j + 1] - b[j + 1]), abs(a[j + 2] - b[j + 2]))
+            if max(d) > threshold:
+                changed += 1
+            luma = abs(sum(w * (a[j + k] - b[j + k]) for k, w in enumerate(WEIGHTS))) / 255
+            luma_sum += luma
+            luma_max = max(luma_max, luma)
     if not count:
         raise SpecError(f"region {region['name']} selects no pixels")
-    result = {"pixels": count, "changed": changed, "changed_fraction": round(changed / count, 6),
-              "mean_luma": round(luma_sum / count, 6), "max_luma": round(luma_max, 6)}
+    # The limits are checked against the exact values; rounding would turn one pixel in a 1080p frame into zero.
+    fraction, mean = changed / count, luma_sum / count
+    result = {"pixels": count, "changed": changed, "changed_fraction": fraction, "mean_luma": mean,
+              "max_luma": luma_max}
     failures = []
-    if "max_changed_fraction" in region and result["changed_fraction"] > region["max_changed_fraction"]:
-        failures.append(f"changed fraction {result['changed_fraction']} > {region['max_changed_fraction']}")
-    if "max_mean_luma" in region and result["mean_luma"] > region["max_mean_luma"]:
-        failures.append(f"mean luminance difference {result['mean_luma']} > {region['max_mean_luma']}")
+    if "max_changed_fraction" in region and fraction > region["max_changed_fraction"]:
+        failures.append(f"changed fraction {fraction:.6g} ({changed} of {count}) > {region['max_changed_fraction']}")
+    if "max_mean_luma" in region and mean > region["max_mean_luma"]:
+        failures.append(f"mean luminance difference {mean:.6g} > {region['max_mean_luma']}")
     result["pass"] = not failures
     result["failures"] = failures
     return result
@@ -158,7 +169,7 @@ def markdown(report):
         for name, r in pair["regions"].items():
             verdict = "pass" if r["pass"] else "FAIL: " + "; ".join(r["failures"])
             lines.append(f"| {pair['reference']} | {pair['candidate']} | {name} | {r['changed']} / {r['pixels']} "
-                         f"| {r['mean_luma']:.4f} | {r['max_luma']:.4f} | {verdict} |")
+                         f"| {r['mean_luma']:.4g} | {r['max_luma']:.4g} | {verdict} |")
     return "\n".join(lines) + "\n"
 
 

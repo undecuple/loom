@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shutil
+import struct
 import sys
 import tempfile
 import unittest
@@ -19,8 +20,7 @@ import sfo  # noqa: E402
 import test_import_scene  # noqa: E402
 
 
-@unittest.skipUnless(shutil.which("godot"), "needs godot on PATH")
-class Launch(unittest.TestCase):
+class Base(unittest.TestCase):
     def setUp(self):
         self.sample = test_import_scene.ImportTest()
         self.sample.setUp()
@@ -48,6 +48,48 @@ class Launch(unittest.TestCase):
             rc = launch_scene.main([str(a) for a in args])
         return rc, out.getvalue() + err.getvalue()
 
+
+class IncompleteExport(Base):
+    """A scene whose per-instance colours are missing or short is refused before Godot runs (no Godot needed)."""
+
+    def test_probe_refuses_missing_or_short_sidecar(self):
+        self.sample.colours(test_import_scene.RED, test_import_scene.BLUE)
+        sidecar = self.sample.folder/test_import_scene.SIDECAR
+        complete = sidecar.read_bytes()
+        sidecar.unlink()
+        rc, text = self.run_cli(self.manifest, self.game, self.sample.path, "--probe", "--godot", self.tmp/"no-godot")
+        self.assertEqual(rc, 1, text)
+        self.assertIn("instance colours: missing sidecar", text)
+        self.assertNotIn("Imported scene", text)
+        sidecar.write_bytes(complete[:-4])
+        rc, text = self.run_cli(self.manifest, self.game, self.sample.path, "--probe", "--godot", self.tmp/"no-godot")
+        self.assertEqual(rc, 1, text)
+        self.assertIn("instance colours: sidecar shorter", text)
+
+    def test_probe_refuses_glb_with_missing_sidecar(self):
+        # A GLB export keeps its colour references pointing at the sidecar beside it.
+        self.sample.colours(test_import_scene.RED, test_import_scene.BLUE)
+        sidecar = self.sample.folder/test_import_scene.SIDECAR
+        meta, binary = test_import_scene.unpack(test_import_scene.pack(self.sample.path))
+        meta["nodes"][1]["extras"]["spindle_instance_colors"] = {
+            "format": "RGBA8", "space": "linear", "vertices": 3, "file": sidecar.name, "offset": 12, "length": 12}
+        text = json.dumps(meta).encode()
+        text += b" " * (-len(text) % 4)
+        glb = self.sample.folder/"scene.glb"
+        glb.write_bytes(struct.pack("<4sIII4s", b"glTF", 2, 28 + len(text) + len(binary), len(text), b"JSON") + text
+                        + struct.pack("<I4s", len(binary), b"BIN\0") + binary)
+        sidecar.write_bytes(sidecar.read_bytes()[:20])
+        rc, text = self.run_cli(self.manifest, self.game, glb, "--probe", "--godot", self.tmp/"no-godot")
+        self.assertEqual(rc, 1, text)
+        self.assertIn("instance colours: sidecar shorter", text)
+        sidecar.unlink()
+        rc, text = self.run_cli(self.manifest, self.game, glb, "--probe", "--godot", self.tmp/"no-godot")
+        self.assertEqual(rc, 1, text)
+        self.assertIn("instance colours: missing sidecar", text)
+
+
+@unittest.skipUnless(shutil.which("godot"), "needs godot on PATH")
+class Launch(Base):
     def test_probe_after_the_input_check(self):
         rc, text = self.run_cli(self.manifest, self.game, self.sample.path, "--probe")
         self.assertEqual(rc, 0, text)
@@ -55,6 +97,9 @@ class Launch(unittest.TestCase):
         glb = self.tmp/"scene.glb"
         glb.write_bytes(test_import_scene.pack(self.sample.path))
         self.assertEqual(self.run_cli(self.manifest, self.game, glb, "--probe")[0], 0)
+        self.sample.colours(test_import_scene.RED, test_import_scene.BLUE)  # a complete export with colours passes
+        rc, text = self.run_cli(self.manifest, self.game, self.sample.path, "--probe")
+        self.assertEqual(rc, 0, text)
 
     def test_refusals(self):
         rc, text = self.run_cli(self.write_manifest("01.29"), self.game, self.sample.path, "--probe")

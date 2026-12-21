@@ -32,7 +32,15 @@ all the same, so it stays in the port's ignored `local/` folder.
 Bad input files exit 2. Rows the port has but the executable doesn't import are counted as `unused_rows`.
 
 **`--fatal`** reads a boot run's fatal report file. Its first line naming `import-unresolved` or
-`syscall-unimplemented` is shown, and any NID on that line is marked in the table.
+`syscall-unimplemented` is shown, and the import or syscall it names is marked in the table. Only the line's typed
+field is read, because the same line carries addresses (registers, return addresses) that look like NIDs:
+- `import-unresolved`: `NID 0x12345678` after the kind (the port runtime's wording), or else the field right after the
+  kind, `import-unresolved: cellFs 0x12345678` (an optional module name, then eight hex digits);
+- `syscall-unimplemented`: `syscall 988` after the kind, or else `syscall-unimplemented: 988`. The syscall's row is
+  marked when the lifted code uses it (`--syscalls`).
+
+A line whose typed field holds more than one different value (a load-time report listing every missing NID, for
+example), or none, prints `FIRST FATAL unparsed: <why>` and marks nothing; the JSON's `fatal.unparsed` says why.
 
 ## Formats
 
@@ -54,12 +62,14 @@ Bad input files exit 2. Rows the port has but the executable doesn't import are 
 ## Test
 
 ```sh
-python3 -m unittest discover -s lift/imports   # 13 tests on synthetic executables and registries
+python3 -m unittest discover -s lift/imports   # 18 tests on synthetic executables and registries
 ```
 
 The tests build small executables with import tables. They check the modules and NIDs in table order, and every
 refusal (an encrypted SELF, a wrong machine, a bad magic, an NID table outside the file, a bad entry size). They
-also check each failure of the status table, the first fatal and the JSON report. On the same synthetic executable,
+also check each failure of the status table, the first fatal and the JSON report, and the fatal parser: an address
+on the line that equals another import's NID, the fatal's order against the table's, an unimplemented syscall, an
+ambiguous line and a load-time list (both refused), and the older one-field forms. On the same synthetic executable,
 the lifter's own import reader gave the same modules and NIDs in the same order.
 
 ## Origin

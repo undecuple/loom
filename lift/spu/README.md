@@ -126,9 +126,32 @@ with `native` and a placeholder flag together, is a problem. The run fails (`JOB
 - a placeholder is registered without an allow entry of the same kind: an **unexpected stopgap**;
 - an allow entry is stale: its key isn't in the layout, or the job isn't registered as that kind any more;
 - with `--milestone M<n>`, an allow entry's `until` is that milestone or earlier, so after M3 the allow file is empty;
+- the manifest was written with another job ABI (its `abi` is not `PK_JOB_ABI_VERSION` in
+  `addons/port_kit/native/spurs/pk_job.h`), or before `pk_jobs_freeze` (`frozen` is not true). No native job then
+  counts as gated (`native_gated=0`);
 - with `--results`, a native body has no passing gate. A gate passes when its plain run and both must-fail controls
-  (`flip` and `noop`) passed; the newest result per unit and control counts;
+  (`flip` and `noop`) of **one run** passed (see below);
 - with `--require-all`, a layout key has nothing registered (a missing native job).
+
+**One run per gate.** Each gate result names what it ran: `build`, the SHA-256 of the devjobs executable (which holds
+the compiled body), and `records_digest`, the record set's identity (the SHA-256 of its files' sorted SHA-256 lines,
+so file names, folders and order don't matter). Per key, the newest result (by `utc`) names the run, and only results
+with both of its identities count; the newest of each control among them is used. So old controls in a reused folder
+never certify a rebuilt body, a new record set or a partial rerun. The gate column, and the reason on the problem line:
+
+| Gate | Meaning |
+|---|---|
+| `pass` | the plain run, `flip` and `noop` of one run all passed |
+| `fail` | a result of that run failed |
+| `partial` | a control of that run was never run |
+| `stale` | a control (or the plain run) exists only from another build of the body or another record set: run it again |
+| `unbound` | the newest result has no identities (written by an older devjobs, or one that couldn't read its executable) |
+| `ambiguous` | the newest results, at the same second, come from more than one run |
+| `none` | no result for the key |
+
+For example: `PROBLEM 02:0000c8 Job.200: native body without a passing gate (gate stale: flip, noop from another
+record set)`. The `JOBS` count line is unchanged; `--json` rows also carry `gate_reason`. Result files from before
+these identities read as `unbound`: run the gate and both controls again.
 
 Two kinds of layout key are never jobs: the policy module (`pm` rows), and an SPU ELF that only wraps a job (its VA is
 a `job_wrapped` row's VA less `scan.wrapper.payload_off`; the payload is the job). They are known keys, so registering

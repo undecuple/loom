@@ -37,7 +37,7 @@ only what changed, and keeps everything it writes private.
 | `cmd` | argv, never a shell line. `{in:NAME}` is an input's absolute path, `{tool:NAME}` a named tool's real path, `{out}` the step's output folder, `{repo}` the title repository. The tool runs in the repository, with `PORT_DERIVE_STEP`, `PORT_DERIVE_OUT` and `PORT_TOOL_<NAME>` (one per named tool) set |
 | `tool_files` | The title's files the tool depends on (scripts, pins, patch lists). Their hashes are recorded, so editing one reruns the step |
 | `tools` | Names of programs the build provides (`--tool NAME=PATH`). Each one's content hash is recorded (a folder skips `.git`, `__pycache__` and `*.pyc`), so a new pin reruns the step; a missing one blocks it |
-| `inputs` | `input:PATH`: one of the player's files or folders. If PATH's first part is a role given with `--input ROLE=DIR`, the rest is under DIR (`input:disc` alone is DIR itself); otherwise PATH is under `--inputs`. `step:ID/PATH`: an earlier step's output. A cycle, a forward reference, `..` or an absolute path is refused. An input may be a link (the player's choice); links inside an input folder are refused |
+| `inputs` | `input:PATH`: one of the player's files or folders. If PATH's first part is a role given with `--input ROLE=DIR`, the rest is under DIR (`input:disc` alone is DIR itself); otherwise PATH is under `--inputs`. `step:ID/PATH`: an earlier step's output, one it declares or a path inside a declared folder (a name it never declares is refused). A cycle, a forward reference, `..` or an absolute path is refused. An input may be a link (the player's choice); links inside an input folder are refused |
 | `outputs` | Files or folders the tool must leave in `{out}` |
 | `timeout` | Optional, in seconds |
 
@@ -68,11 +68,29 @@ python3 $D leaks --work local/derived --path ~/game out/project   # the built pr
   nothing.
 - **`run`:**
   - runs the `run` steps in order. A step that uses a rerun step reruns too;
-  - a blocked step stops everything before anything runs;
+  - a blocked step stops everything before anything runs. Every input, tool file and tool of every selected step
+    is checked first, so a missing one stops a clean build just as it stops a repeated one, even when the tool
+    would ignore it. The only input allowed to be missing then is one an earlier step in the same run makes; it
+    is checked again after that step and before the step that uses it, which then stops with
+    `step ID not run: missing input NAME (step:...)`;
   - `--only ID` runs a step and what it needs;
   - `--force` reruns everything selected.
 - **A step writes into a fresh folder,** which replaces `WORK/ID` only when the tool exited 0 and left every output.
-  A failed or interrupted run leaves the previous result, never a partial one, and stops the steps after it.
+  A failed or interrupted run leaves the previous result, never a partial one, and stops the steps after it. The
+  staging folder is new for every run (`WORK/.ID.running-*`, `WORK/.ID.adopting-*`): an earlier run's leftovers,
+  or anything else of that name, are never cleared or reused.
+- **Publishing keeps the last good result.** The previous `WORK/ID` is renamed to `WORK/.ID.previous`, the staged
+  folder to `WORK/ID`, and only then is the previous one removed. If a rename fails, the previous folder goes back
+  at once. If the process dies between the two renames, the next `plan`, `run` or `adopt` first restores
+  `WORK/.ID.previous` (or removes it, when the new result was already in place) and says so. A `.ID.previous`
+  that is not the runner's own stops the command. `adopt --move` links the files into its staging folder (copies
+  them across filesystems) and removes the originals only after the result is published, so a failure keeps them.
+- **Only the runner's own folders are replaced.** `run` and `adopt` replace `WORK/ID` only when it is absent, empty,
+  or a step folder this runner wrote for `ID`: its `.port-derived` marker and a `.derive.json` naming the step. A
+  folder without them (your notes, another tool's output, a broken record) stops the command before any tool runs
+  or any file is copied or moved, and nothing in it is touched. The work folder may not overlap `--inputs` or an
+  input role (either inside the other), the repository may not sit inside it, and `adopt --from` may not overlap the
+  step's folder.
 - **An unchanged output keeps its time.** When a rerun step writes a file identical to the one it replaces, the new
   file gets the old one's times, so a build tool that compares times (Ninja, Make) recompiles only what changed: a
   relift that changes one chunk recompiles one chunk. The old file must still match its record; a file edited by
@@ -92,7 +110,12 @@ python3 $D leaks --work local/derived --path ~/game out/project   # the built pr
   `plan` then reports the step up to date until something changes. Use it to avoid redoing an expensive step whose
   result you already have.
 - **`guard`** fails when a tree holds a folder marked `.port-derived`, or any file whose sha256 matches a recorded
-  output, even renamed.
+  output, even renamed. `--work` must hold at least one step record with outputs, or there is nothing to compare
+  against; `guard --marker-only` checks for marked folders alone, and its result line says so.
+- **Both scans read what they are given, or refuse** (exit 2). A tree may be a folder or a single file. A tree,
+  `--work` or `--path` that does not exist, a folder that cannot be read and a scan that finds no files are refused,
+  never passed. The result line counts what was read: `derive guard: PASS (0 derived files; 12 files checked against
+  5 outputs from 3 step records)`, `derive leaks: PASS (0 of 12 files hold a private path)`.
 - **`leaks --work DIR [--path PATH ...] TREE ...`** fails when a file in a tree holds one of the player's own folder
   paths: the work folder, the home folder, or any `--path` (give the game folder). Run it on the built project and
   library, and on anything else before it is shared (a bundle, a crash report). Each folder is looked for as given and
@@ -114,7 +137,23 @@ The tests use synthetic files and a synthetic tool. They check:
 - an edited output reruns its step;
 - a rerun keeps the times of unchanged outputs and not of the changed one, and a hand-edited old output keeps nothing;
 - a failing step keeps nothing and stops the steps after it;
+- an unmarked `WORK/ID` (no marker, a marker alone, another step's record, a broken record, a file) stops `run`,
+  `adopt` and `adopt --move` before any tool runs, and its sentinel file survives; a matching record is replaced;
+- staging folders are new for every run: planted `.ID.running`, `.ID.adopting` and look-alike folders survive a
+  run, an adoption and a failed run, and a failed run leaves no staging folder of its own;
+- an `OSError` injected before and after each of the two publishing renames, as a plain failure and as a crash
+  that stops every later rename and removal: the old or the new result always survives, a plain failure puts it
+  back at once, and a restart recovers it and then rebuilds; a foreign `.ID.previous` is refused and kept;
+- `adopt --move` with the same faults, with and without an earlier result: until the result is published the
+  original files stay where they were, and they are removed once it is;
+- a work folder inside the inputs, inputs or a role inside the work folder, a repository inside it, and
+  `adopt --from` the step's folder, its parent or a folder inside it are refused, and the step's result survives;
 - a missing output fails, and a missing input blocks every step;
+- an engineering review's preflight cases: a missing input the tool ignores stops a cold and a warm build alike
+  (nothing runs, nothing is recorded), a missing tool file or an unbound tool behind a step that runs first stops
+  the build before that step (no `KeyError`), an upstream name a step never declares is refused, and a path inside
+  a declared folder that the producer did not write stops the consumer after the producer runs, then blocks the
+  next plan;
 - `--only` selects a step and what it needs;
 - the hash cache reads nothing unchanged on a second plan, reads only the changed file after an edit, and `--rehash` reads everything;
 - roles (a linked folder and a file, given separately or as a map) replace `--inputs`; a missing role blocks its step; malformed or repeated roles are refused;
@@ -122,6 +161,10 @@ The tests use synthetic files and a synthetic tool. They check:
 - `adopt` records existing outputs without running the step (copied, not moved), and the step reruns once its input changes; a missing folder, missing outputs or an unknown step are refused;
 - fourteen bad declarations are refused;
 - `guard` catches a renamed derived file and a copied step folder.
+- both scans, on a release folder holding a derived copy and a log with the work folder: the folder fails, each
+  offending file given alone fails, and a misspelled folder is refused; a missing or record-less `--work` is refused
+  unless `--marker-only` is asked for (which still catches a marked folder); an empty tree, a missing `--work` or
+  `--path` for `leaks`, and an unreadable subfolder are refused.
 - `leaks` passes a clean project and skips derive's records; it catches the work folder, a `--path` folder in UTF-16
   and the work folder with backslashes in a library, and the home folder in a crash note read in 7-byte blocks, and
   never prints the path.

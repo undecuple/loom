@@ -37,6 +37,18 @@ def fake_tool(folder, name, banner):
     return p
 
 
+# The files a godot-cpp source tree must have for the probe to call it one (an empty file each).
+CPP_LAYOUT = ("CMakeLists.txt", "binding_generator.py", "include/godot_cpp/core/defs.hpp", "src/godot.cpp",
+              "gdextension/extension_api-4-7.json")
+
+
+def cpp_tree(folder, files=CPP_LAYOUT):
+    for rel in files:
+        path = os.path.join(folder, *rel.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "w").close()
+
+
 def zip_with(path, members):
     with zipfile.ZipFile(path, "w") as z:
         for name, data, mode in members:
@@ -307,7 +319,7 @@ class Commands(unittest.TestCase):
                 bins["clang"] = "bin/clang"
             comps.append({"name": name, "version": "x", "url": f"https://example.invalid/{archive}", "sha256": h,
                           "archive": "zip", "dest": name, "bin": bins, "license": "test"})
-        h = zip_with(os.path.join(self.bundle, "cpp.zip"), [("CMakeLists.txt", b"# godot-cpp\n", 0o100644)])
+        h = zip_with(os.path.join(self.bundle, "cpp.zip"), [(rel, b"", 0o100644) for rel in CPP_LAYOUT])
         comps.append({"name": "godot-cpp", "version": "c0ffee", "url": "https://example.invalid/cpp.zip", "sha256": h,
                       "archive": "zip", "dest": "godot-cpp", "bin": {}, "license": "test"})
         self.pins = os.path.join(self.tmp, "pins.json")
@@ -334,6 +346,7 @@ class Commands(unittest.TestCase):
         rc, out, err = self.cli("probe", "--root", self.root)
         self.assertEqual(rc, 0, out + err)
         self.assertIn("ok   godot-cpp c0ffee", out)
+        self.assertIn("revision verified (install stamp)", out)
         rc, out, _ = self.cli("env", "--root", self.root)
         self.assertEqual(rc, 0)
         env = subprocess.run(["sh", "-c", out + '\ncommand -v clang++; echo "$PORT_GODOT_CPP $PORT_CLANG_MAJOR '
@@ -356,6 +369,91 @@ class Commands(unittest.TestCase):
             os.environ["PATH"] = old
         self.assertEqual(rc, 0, err)
         self.assertIn("(godot, llvm, godot-cpp)", out)
+
+    def probe_cpp(self):
+        rc, out, err = self.cli("probe", "--root", self.root)
+        line = next((x for x in out.splitlines() if " godot-cpp " in x), "")
+        return rc, line, out + err
+
+    def replace_cpp(self, files=()):
+        """Fetch the fake toolchain, then put a godot-cpp folder of the given files in place of the installed one."""
+        rc, _, err = self.cli("fetch", "--root", self.root, "--offline", self.bundle)
+        self.assertEqual(rc, 0, err)
+        cpp = os.path.join(self.root, "godot-cpp")
+        shutil.rmtree(cpp)
+        os.makedirs(cpp)
+        cpp_tree(cpp, files)
+        return cpp
+
+    def test_godot_cpp_empty_folder(self):
+        self.replace_cpp()
+        rc, line, out = self.probe_cpp()
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(line.strip().startswith("MISS"), line)
+        self.assertIn("no CMakeLists.txt", line)
+
+    def test_godot_cpp_placeholder_file(self):
+        self.replace_cpp(["CMakeLists.txt"])                   # planted: only an empty CMakeLists.txt
+        rc, line, out = self.probe_cpp()
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(line.strip().startswith("MISS"), line)
+        self.assertIn("not a godot-cpp source tree", line)
+        self.assertIn("binding_generator.py", line)
+
+    def test_godot_cpp_without_a_revision_record(self):
+        self.replace_cpp(CPP_LAYOUT)                           # the right layout, but nothing says which commit
+        rc, line, out = self.probe_cpp()
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(line.strip().startswith("FAIL"), line)
+        self.assertIn("revision unverified", line)
+        self.assertNotIn("ok  ", line)
+
+    def test_godot_cpp_wrong_revision(self):
+        cpp = self.replace_cpp(CPP_LAYOUT)
+        with open(os.path.join(cpp, fetch.STAMP), "w") as f:  # an install stamp of another commit
+            json.dump({"name": "godot-cpp", "version": "deadbeef", "hash": ["sha256", "0" * 64]}, f)
+        rc, line, out = self.probe_cpp()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("revision deadbeef, not the pin", line)
+
+    def git_checkout(self, cpp):
+        git = ["git", "-C", cpp, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "fixture"], check=True)
+        return subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_godot_cpp_git_checkout(self):
+        cpp = self.replace_cpp(CPP_LAYOUT)
+        head = self.git_checkout(cpp)
+        rc, line, out = self.probe_cpp()                       # the pin is c0ffee: the checkout is elsewhere
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"revision {head}, not the pin", line)
+        with open(self.pins) as f:
+            pins = json.load(f)
+        pins["godot_cpp_commit"] = head
+        for c in pins["platforms"][toolchain.host_platform()]["components"]:
+            if c["name"] == "godot-cpp":
+                c["version"] = head
+        with open(self.pins, "w") as f:
+            json.dump(pins, f)
+        rc, line, out = self.probe_cpp()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("revision verified (git checkout)", line)
+
+    def test_compile_line_says_what_it_proves(self):
+        # The compile check is the compiler's own; it must not read as a godot-cpp build.
+        rc, _, err = self.cli("fetch", "--root", self.root, "--offline", self.bundle)
+        self.assertEqual(rc, 0, err)
+        real = toolchain.compile_check
+        toolchain.compile_check = lambda entry, root: (True, "a C++ test program compiled, linked and ran")
+        try:
+            rc, out, err = self.cli("probe", "--root", self.root, "--compile")
+        finally:
+            toolchain.compile_check = real
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("godot-cpp itself is compiled by the port's build", out)
 
     def test_refusals(self):
         rc, _, err = self.cli("fetch", "--root", self.root, "--only", "nope", "--offline", self.bundle)

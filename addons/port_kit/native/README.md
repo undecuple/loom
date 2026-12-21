@@ -24,7 +24,10 @@ devjobs gate <unit> <file.pkjr | folder>... [--control flip|noop] [--quiet] [--r
 ```
 
 `--result-dir` also writes each run's result as `DIR/<unit>[.<control>].json`, and `manifest` writes the registry
-(`pk_jobs_write_manifest`). `lift/spu/job_status.py` reads both to build the
+(`pk_jobs_write_manifest`). A result carries the counts, `pass`, `utc` and two identities that bind a plain run and
+its controls into one run: `build`, the SHA-256 of the devjobs executable (read from `/proc/self/exe`, so `null`
+off Linux), and `records_digest`, the SHA-256 of the record files' sorted SHA-256 lines (all files given, including
+ones the noop control skips as trivial). `lift/spu/job_status.py` reads both to build the
 [job status table](../../../lift/spu/README.md#the-job-status-table).
 
 **What a gate checks:**
@@ -210,7 +213,10 @@ output, when:
 - the data continues past the declared size, or ends before it;
 - the input ends inside the stream.
 
-With an unknown size, the end marker is required. With a known size, an end marker is allowed after the last byte.
+With an unknown size, the end marker is required. With a known size, an end marker is allowed after the last byte,
+and a stream may also simply stop at its declared size, with no end marker: its last symbols can decode from the bytes
+the range coder already holds, so the input may run out a few output bytes before the size is reached. Truncation is
+judged only by a real read past the end of the input, never by the input being used up early.
 
 **Origin:** written for Loom from the format's public description, the LZMA specification in the LZMA SDK (public
 domain). No decoder code is taken from the SDK or any other implementation.
@@ -239,7 +245,10 @@ The native job manager (`spurs/pk_job_manager.h`) doesn't exist yet. Until it do
 caller that passes the time it queued the job.
 
 **How it counts.** The body runs through a counting copy of the io table. Every member is forwarded, and a NULL
-member stays NULL, so bodies that test for `submit` or `atomic_cas_be64` see what they would without it. Counters
+member stays NULL, so bodies that test for `submit` or `atomic_cas_be64` see what they would without it. Each
+forwarded call reaches the caller's own callback with the caller's own `user` pointer and returns its result
+unchanged. This includes the test decrementer source (`dec_read`, `dec_write`), so a profiled replay serves the same
+captured reads as an unprofiled one, and a player build still sees a supplied source and refuses it. Counters
 are relaxed atomics, one slot per registry position, so only calls on a frozen registry are counted. Calls for an
 unregistered key are never counted.
 
@@ -368,7 +377,12 @@ It prints counts and hashes only and takes one to three minutes on one core. A w
   float multiply with a constant blob). They run on 60 records from `make_demo_records.py`, whose expected outputs
   are computed independently in Python. The gate must pass, the flip and noop controls must pass, and the
   planted-fault builds must fail;
-- **two refusals:** an empty record set, and records of another unit.
+- **two refusals:** an empty record set, and records of another unit;
+- **the job status table** over the results and `devjobs manifest`: a pass, then a missing control, an unexpected
+  stopgap and a manifest of another ABI must fail. The result identities are checked against Python's hashlib (the
+  executable and the record set). Reruns into a copy of the results folder must fail with the stale controls named:
+  a plain run on another record set, and one from a rebuilt executable (a byte appended). Both controls on the new
+  record set make that job pass again.
 
 `test/stopgap/run_test.sh` (the flake's `stopgap` check, clang) runs:
 - **37 unit checks** on synthetic bodies and guest memory: a hand-wrapped LS body (get, transform, put; a list round
@@ -380,7 +394,11 @@ It prints counts and hashes only and takes one to three minutes on one core. A w
   - as a test build, with 13 checks: served reads; each named difference; the host clock without a source; the
     gate end to end (a matching record passes, a short one fails, one without `in.dec` runs); the capture wrapper's
     record, which the gate passes;
-  - as a player build, where a source on the io is refused by name;
+  - as a player build, where a source on the io is refused by name, both directly and when the registry dispatches
+    the job;
+  - both again with `-DPK_SG_TEST_PROFILED`: the registry frozen and the job profiler on, so every registry run goes
+    through the profiler's counting io. The test build must still pass all 13 checks (every captured read served),
+    the player build must still refuse the source, and the profiler must have counted each run;
   - plus a planted build that must fail, and the test build under ASan and UBSan;
 - **25 checks of decision 18** (`test_stopgap_atomics.cpp`), on a guest memory with real atomic word access:
   - the decrementer counts down at about 79.8 MHz; `SPU_WrDec` and channel 69 are ignored; RdMachStat reads 0;
@@ -414,13 +432,19 @@ It prints counts and hashes only and takes one to three minutes on one core. A w
 - a symbol check: the adapter's object defines nothing interpreter-, queue- or kernel-shaped.
 
 `test/lzma/run_test.sh` (the flake's `lzma` check, clang) builds the decoder with warnings as errors, then builds
-its driver with AddressSanitizer and UBSan, and runs 16 tests against Python's `lzma` (liblzma):
+its driver with AddressSanitizer and UBSan, and runs 17 tests against Python's `lzma` (liblzma), plus 3 of the
+test helper itself:
 - **bit-exact output:**
   - seven payloads, including empty, one byte, long zero runs, text, noise and mixed;
   - unknown and known sizes;
   - six lc/lp/pb combinations (liblzma's encoder caps lc + lp at 4), four dictionary sizes from 4 KiB to 16 MiB,
     and three presets;
   - raw data with outside properties;
+  - streams that stop at their declared size with no end marker: 60 lengths (200 + 37k bytes of random text),
+    raw at whole-buffer and 1-byte-in chunking and as alone streams, each giving its plaintext with the input
+    count equal to the stream's length, and each still refused as truncated one byte short. liblzma can't write
+    such streams, so `test/lzma/lzma_synth.py` does: a small encoder ported from another port's test kit (same
+    author, MIT), every stream checked against liblzma before use;
   - chunkings down to 1 byte in and 1 byte out, `decode_all` at exact output capacity, and trailing input handed
     back;
 - **must fail:**
@@ -433,6 +457,12 @@ its driver with AddressSanitizer and UBSan, and runs 16 tests against Python's `
   - every truncation, at 1-byte and whole-buffer chunking;
 - **fuzz:** 300 garbled streams (bit flips, garbage tails, random data, random bytes). None may crash, trip a
   sanitizer or stall, and a clean end must still give the declared size.
+- **the driver protocol:** every run must print the driver's `status=S in=N out=M` line and exit 0 for a clean end,
+  1 for an error status (the must-fail cases). Anything else, such as a sanitizer that ends the driver before its
+  status line or after it with its own exit code, fails with the exit code and the last 2,000 characters of
+  stderr, not a Python parse error. Three more tests run that helper against fake drivers (stderr only, a silent
+  crash, a status line with a sanitizer's exit, a garbled line, and a clean and a must-fail run); they need no
+  build.
 
 Four planted decoder bugs each fail the suite: the probability update, the long length base, the dictionary bound
 and the clean-end check.
@@ -451,15 +481,16 @@ times: plain, with a planted wrong expectation (which must fail), and under Addr
   - a completion that writes outside the outputs, which the recording io refuses (`PK_JOB_EIO`);
   - a counter already at zero (`PK_JOB_EPROTO`), and an output outside guest memory (`PK_JOB_EIO`).
 
-`test/jobprof/run_test.sh` (the flake's `jobprof` check, clang) runs 40 checks on synthetic jobs and guest memory:
+`test/jobprof/run_test.sh` (the flake's `jobprof` check, clang) runs 41 checks on synthetic jobs and guest memory:
 - **counting:** off by default, and nothing counted before `pk_jobs_freeze` or for an unregistered key. Then two
   frames of known work: calls, bytes in and out (a failed read not counted), atomics, errors (a failed read, and a
   parameter block the registry refuses), a 2 ms body's time and longest call, and a 5 ms queue wait. An empty frame
   is kept;
 - **the history:** bounded, keeping the newest frames; stop keeps it for a final dump; `PK_JOB_PROFILE` unset, 0, not
   a number, and 3;
-- **the counting io:** every member forwarded, the log reaching the caller, NULL members still NULL, a 64-bit CAS
-  counted;
+- **the counting io:** every member forwarded, the log reaching the caller, the test decrementer source reaching the
+  caller's own callbacks with the caller's own `user` pointer and their return codes kept, NULL members still NULL,
+  a 64-bit CAS counted;
 - **threads:** four threads with 1000 calls each in one frame give exact totals;
 - **the dump:** its schema, rows, flag names and an escaped name;
 - **overhead:** on an empty body, under 2000 ns per call (about 50 ns measured; the bound only catches a lock, an

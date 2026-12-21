@@ -170,6 +170,67 @@ publish(store, stage, dict(revision="a"*40, inputs={"source":"b"*64}, lock=depen
         self.assertEqual(state(self.root)["current"], good)
         selected(self.root, self.required, "test")
 
+    def damage_first(self):
+        (self.root / self.first / "runtime" / "mesh").write_bytes(b"bad")
+        with self.assertRaisesRegex(ValueError, "damaged or unexpected file mesh"):
+            selected(self.root, self.required, "test")
+
+    def quarantined(self):
+        folder = self.root / "quarantine"
+        return sorted(os.listdir(folder)) if folder.exists() else []
+
+    def test_rebuild_repairs_a_damaged_first_generation(self):
+        # The only generation is damaged; rebuilding the same bytes replaces it and keeps the bad copy aside.
+        self.damage_first()
+        self.assertEqual(self.build(), self.first)
+        runtime, _ = selected(self.root, self.required, "test")
+        self.assertEqual(runtime, self.root / self.first / "runtime")
+        self.assertEqual((runtime / "mesh").read_bytes(), b"abc")
+        self.assertEqual(state(self.root), {"current": self.first})
+        self.assertEqual(self.quarantined(), [f"{self.first}.1"])
+        self.assertEqual((self.root / "quarantine" / f"{self.first}.1" / "runtime" / "mesh").read_bytes(), b"bad")
+        # A second repair keeps the first quarantined copy.
+        self.damage_first()
+        self.build()
+        self.assertEqual(self.quarantined(), [f"{self.first}.1", f"{self.first}.2"])
+
+    def test_repair_of_a_damaged_manifest(self):
+        (self.root / self.first / "manifest.json").unlink()
+        self.assertEqual(self.build(), self.first)
+        selected(self.root, self.required, "test")
+
+    def test_interrupted_repair_recovers(self):
+        self.damage_first()
+        stage = Path(tempfile.mkdtemp(dir=self.root))
+        (stage / "runtime").mkdir()
+        for name in self.required:
+            (stage / "runtime" / name).write_bytes(b"abc")
+        rename = os.rename
+
+        def stop(src, dst):
+            if Path(src) == stage:                             # the damaged copy is aside; the move never happens
+                raise InterruptedError
+            rename(src, dst)
+        with patch("os.rename", stop), self.assertRaises(InterruptedError):
+            publish(self.root, stage, self.meta, self.required, "test", lambda runtime: None)
+        self.assertEqual(self.quarantined(), [f"{self.first}.1"])
+        self.assertEqual((stage / "runtime" / "mesh").read_bytes(), b"abc")   # the verified stage is kept
+        # Publishing the kept stage, or a fresh rebuild, completes the repair.
+        self.assertEqual(publish(self.root, stage, self.meta, self.required, "test", lambda runtime: None),
+                         self.first)
+        runtime, _ = selected(self.root, self.required, "test")
+        self.assertEqual((runtime / "mesh").read_bytes(), b"abc")
+
+    def test_healthy_generation_is_reused_untouched(self):
+        folder = self.root / self.first
+        before = (folder.stat().st_ino, (folder / "runtime" / "mesh").stat().st_ino,
+                  (folder / "manifest.json").stat().st_mtime_ns)
+        self.assertEqual(self.build(), self.first)
+        after = (folder.stat().st_ino, (folder / "runtime" / "mesh").stat().st_ino,
+                 (folder / "manifest.json").stat().st_mtime_ns)
+        self.assertEqual(before, after)
+        self.assertEqual(self.quarantined(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

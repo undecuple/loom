@@ -1,7 +1,7 @@
 extends SceneTree
 ## The port status dock's model and panel on synthetic reports (no game data): each known schema's row and state,
 ## the newest report per schema, unknown files skipped, a broken file shown as failed, details capped, and the panel
-## filled from a folder named in the project setting.
+## filled from a folder named in the project setting, and lift_coverage.py's audit verdicts agreeing with the dock.
 ## Run headless: godot --headless --path PROJECT --script res://addons/port_kit/test/check_status.gd
 
 const Model := preload("res://addons/port_kit/status/status_model.gd")
@@ -22,6 +22,27 @@ func write(path: String, data) -> void:
 	f.close()
 
 
+## lift_coverage.py's own reports for a matching, a mismatched and an empty audit log (run_test.sh writes them with
+## test_lift_coverage.py --status-cases): the dock's state must agree with the tool's exit code and last line.
+func check_lift_cases(folder: String) -> void:
+	if folder.is_empty():
+		print("lift cases: skipped (PORT_KIT_LIFT_CASES is not set)")
+		return
+	var cases = JSON.parse_string(FileAccess.get_file_as_string(folder.path_join("cases.json")))
+	check(cases is Array and cases.size() == 3, "three lift cases in %s" % folder)
+	if not cases is Array:
+		return
+	var agree := 0
+	for case in cases:
+		var doc = JSON.parse_string(FileAccess.get_file_as_string(folder.path_join(case["name"] + ".json")))
+		var state: String = Model.summarize(doc)["state"] if doc is Dictionary else "missing"
+		var passed: bool = int(case["rc"]) == 0
+		var ok: bool = state == ("pass" if passed else "fail") and (case["last"] == "LIFT-COVERAGE OK") == passed
+		check(ok, "lift case %s: exit %d, last line %s, dock %s" % [case["name"], case["rc"], case["last"], state])
+		agree += 1 if ok else 0
+	print("lift cases: %d agree" % agree)
+
+
 func _initialize() -> void:
 	var lift := {"schema": "loom.lift-coverage/1", "counts": {"lifted functions": 9, "functions.json entries": 10,
 		"gap": 2, "mid": 1, "markers": 0}}
@@ -32,6 +53,11 @@ func _initialize() -> void:
 	check(row["state"] == "fail" and row["details"][0] == "lifted functions 9 < min 10", "lift gate failure")
 	lift["gate"] = {"failures": []}
 	check(Model.summarize(lift)["state"] == "pass", "lift gate pass")
+	lift["gate"] = {}                                                          # planted: no failure list
+	check(Model.summarize(lift)["state"] == "fail", "lift gate without a failure list")
+	lift["gate"] = "ok"                                                        # planted: not an object
+	check(Model.summarize(lift)["state"] == "fail", "lift gate that is not an object")
+	check_lift_cases(OS.get_environment("PORT_KIT_LIFT_CASES"))
 
 	var jobs := {"schema": "loom.job-status/1", "title": "demo", "milestone": "M3", "problems": [],
 		"counts": {"layout": 10, "native": 1, "stopgap": 9, "null": 0, "null_zero": 0, "missing": 0}}

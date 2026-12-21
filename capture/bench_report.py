@@ -12,8 +12,11 @@ where only the report's shape is tested).
 
 The default target is the ports' performance bar: p99 at or under 16.7 ms at 1080p with the Compatibility
 renderer. Give --expect-renderer and --expect-size so a run at another size or renderer can't pass by accident.
+--require-focus fails a run with any sampled frame unfocused, and refuses (exit 2) a report whose unfocused_frames
+is missing, null, not an integer or more than the sampled frames; without it, older reports are read for timing.
 
-Exit 0 pass, 1 fail, 2 bad input (missing fields, too few samples, inconsistent rows).
+Exit 0 pass, 1 fail, 2 bad input (missing fields, too few samples, inconsistent rows, no valid focus count when
+focus is required).
 """
 import argparse
 import json
@@ -51,6 +54,20 @@ def validate(run):
             raise ReportError(f"view {index}: a frame interval of zero or less")
 
 
+def focus_count(run):
+    """The report's count of sampled frames without window focus, checked: --require-focus can't pass on a count
+    that is missing, null, not an integer or outside 0 to the number of sampled frames."""
+    value = run.get("unfocused_frames")
+    sampled = run["samples"] * len(run["views"])
+    if value is None:
+        raise ReportError("--require-focus: the report has no unfocused_frames count (an older or incomplete "
+                          "report; it can still be read without --require-focus)")
+    if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= sampled:
+        raise ReportError(f"--require-focus: unfocused_frames {value!r} is not an integer from 0 to the "
+                          f"{sampled} sampled frames")
+    return value
+
+
 def summarise(run, percentile=99, target_ms=16.7):
     validate(run)
     views = []
@@ -80,8 +97,10 @@ def evaluate(run, args):
                         f"{args.expect_size[0]}x{args.expect_size[1]}")
     if run["vsync"]:
         problems.append("vsync was on")
-    if args.require_focus and run.get("unfocused_frames", 0):
-        problems.append(f"{run['unfocused_frames']} sampled frames without window focus")
+    if args.require_focus:
+        unfocused = focus_count(run)
+        if unfocused:
+            problems.append(f"{unfocused} sampled frames without window focus")
     for index, view in enumerate(views):
         if not view["pass_target"]:
             problems.append(f"view {index}: p{args.percentile:g} {view['chosen']} ms over {args.target_ms} ms")

@@ -146,6 +146,19 @@ void count_log(void* u, const char* msg)
     auto* c = (CountingIo*)u;
     c->inner->log(c->inner->user, msg);
 }
+// The test decrementer source (pk_job.h): forwarded with the caller's own user pointer and return code, so a profiled
+// replay serves the same captured reads and writes as an unprofiled one, and a player build still sees the source and
+// refuses it.
+int count_dec_read(void* u, uint32_t* value)
+{
+    auto* c = (CountingIo*)u;
+    return c->inner->dec_read(c->inner->user, value);
+}
+int count_dec_write(void* u, uint32_t value)
+{
+    auto* c = (CountingIo*)u;
+    return c->inner->dec_write(c->inner->user, value);
+}
 
 int run_profiled(size_t slot, const pk_job_desc* d, const pk_job_args* a, const pk_job_io* io, uint64_t queued_ns)
 {
@@ -159,6 +172,8 @@ int run_profiled(size_t slot, const pk_job_desc* d, const pk_job_args* a, const 
     w.submit = io->submit ? count_submit : nullptr;
     w.log = io->log ? count_log : nullptr;
     w.atomic_cas_be64 = io->atomic_cas_be64 ? count_cas64 : nullptr;
+    w.dec_read = io->dec_read ? count_dec_read : nullptr;
+    w.dec_write = io->dec_write ? count_dec_write : nullptr;
     const uint64_t t0 = now_ns();
     const int r = run_checked(d, a, &w);
     const uint64_t took = now_ns() - t0;

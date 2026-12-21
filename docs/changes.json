@@ -1,0 +1,258 @@
+{
+ "format": "loom.changes/1",
+ "about": "One row per finding of the engineering review of Loom 0.1.0 (public commit 6239108): the paths a fix touches, the test that covers it, the must-fail control that showed the test can fail, its status and what remains. CHANGELOG.md names the same IDs; ci/export/changes.py checks the two agree. status: merged (change is the commit on main), open (change is the pull request, PR #N) or not addressed. semantics: what a port that keeps a baseline, cache, record or report sees change.",
+ "review": "loom-6239108",
+ "previous_release": "0.1.0",
+ "findings": [
+  {
+   "id": "loom-6239108/F1",
+   "title": "A successful step can erase an unrelated directory",
+   "status": "merged",
+   "change": "1a74ed8",
+   "paths": [
+    "localbuild/derive/derive.py",
+    "localbuild/derive/test_derive.py",
+    "localbuild/derive/README.md"
+   ],
+   "test": "python3 -W error::ResourceWarning -m unittest discover -s localbuild/derive",
+   "control": "Ownership check disabled, overlap check disabled, the old fixed staging path restored: each fails its named test.",
+   "semantics": "run and adopt refuse a work folder they did not write; staging folders are new per run.",
+   "limitation": "No lock on the work root for two concurrent runs."
+  },
+  {
+   "id": "loom-6239108/F2",
+   "title": "A failed final rename loses the last good result",
+   "status": "merged",
+   "change": "157e3dd",
+   "paths": [
+    "localbuild/derive/derive.py",
+    "localbuild/derive/test_derive.py",
+    "localbuild/derive/README.md"
+   ],
+   "test": "python3 -W error::ResourceWarning -m unittest discover -s localbuild/derive",
+   "control": "Recovery disabled, the in-process rollback removed, adopt --move back to a rename of the originals: each fails its named test.",
+   "semantics": "Publishing goes through a .ID.previous folder; plan, run and adopt finish an interrupted publish first.",
+   "limitation": "No explicit gc; a gc must never touch an interrupted adopt --move."
+  },
+  {
+   "id": "loom-6239108/F3",
+   "title": "Missing prerequisites can pass on a clean build",
+   "status": "merged",
+   "change": "c973530",
+   "paths": [
+    "localbuild/derive/derive.py",
+    "localbuild/derive/test_derive.py",
+    "localbuild/derive/README.md"
+   ],
+   "test": "python3 -W error::ResourceWarning -m unittest discover -s localbuild/derive",
+   "control": "The early return of the planner restored, the recheck before a step removed, the declared-output check removed: each fails its named test.",
+   "semantics": "step:ID/PATH must name a declared output; nothing is recorded with a missing hash.",
+   "limitation": "plan still creates the work root."
+  },
+  {
+   "id": "loom-6239108/F4",
+   "title": "Release scans can pass without reading the requested files",
+   "status": "merged",
+   "change": "7272127",
+   "paths": [
+    "localbuild/derive/derive.py",
+    "localbuild/derive/test_derive.py",
+    "localbuild/derive/README.md"
+   ],
+   "test": "python3 -W error::ResourceWarning -m unittest discover -s localbuild/derive",
+   "control": "The walk error handler dropped fails the unreadable-folder test; the inventory check dropped fails the record-inventory test.",
+   "semantics": "guard needs a --work folder with step records, or --marker-only; a scan that reads no files is refused.",
+   "limitation": "None recorded."
+  },
+  {
+   "id": "loom-6239108/F5",
+   "title": "A verified GLB can be missing Spindle's per-instance colours",
+   "status": "merged",
+   "change": "e64b402",
+   "paths": [
+    "pack/gltf/import_scene.py",
+    "pack/gltf/test_import_scene.py",
+    "pack/gltf/README.md",
+    "localbuild/launch/launch_scene.py",
+    "localbuild/launch/test_launch_scene.py",
+    "localbuild/launch/README.md",
+    "docs/code-map.md"
+   ],
+   "test": "python3 -W error::ResourceWarning -m unittest discover -s pack/gltf",
+   "control": "Skipping the embedding fails the three packing tests.",
+   "semantics": "Packed GLBs embed the colours in a buffer view and rewrite the reference to {format, space, vertices, bufferView}.",
+   "limitation": "Loom has no Godot-side reader of the embedded colours yet."
+  },
+  {
+   "id": "loom-6239108/F6",
+   "title": "Profiling changes the result of SPU replay",
+   "status": "merged",
+   "change": "5e5bfec",
+   "paths": [
+    "addons/port_kit/native/spurs/pk_job_registry.cpp",
+    "addons/port_kit/native/test/stopgap/test_stopgap_dec.cpp",
+    "addons/port_kit/native/test/stopgap/run_test.sh",
+    "addons/port_kit/native/test/jobprof/test_job_profile.cpp",
+    "addons/port_kit/native/README.md"
+   ],
+   "test": "nix build ./nix#checks.x86_64-linux.stopgap ./nix#checks.x86_64-linux.jobprof",
+   "control": "A fix that copies only the function pointers fails two jobprof checks and crashes the profiled replay.",
+   "semantics": "None: the counting io now forwards dec_read and dec_write with the caller's own user pointer.",
+   "limitation": "None recorded."
+  },
+  {
+   "id": "loom-6239108/F7",
+   "title": "A failed PPU audit can show green in Godot",
+   "status": "merged",
+   "change": "670275a",
+   "paths": [
+    "lift/ppu/lift_coverage.py",
+    "lift/ppu/test_lift_coverage.py",
+    "lift/ppu/README.md",
+    "addons/port_kit/status/status_model.gd",
+    "addons/port_kit/test/check_status.gd",
+    "addons/port_kit/test/run_test.sh"
+   ],
+   "test": "python3 -W error -m unittest discover -s lift/ppu; nix build ./nix#checks.x86_64-linux.port_kit",
+   "control": "Dropping the missing-total check fails both new Python tests.",
+   "semantics": "--audit-log needs all three totals; gate.failures holds every failure; the status dock passes only an empty failure list.",
+   "limitation": "None recorded."
+  },
+  {
+   "id": "loom-6239108/F8",
+   "title": "Old SPU controls can certify a new run",
+   "status": "merged",
+   "change": "e74eb80",
+   "paths": [
+    "lift/spu/job_status.py",
+    "lift/spu/test_job_status.py",
+    "lift/spu/README.md",
+    "addons/port_kit/native/devjobs/pk_gate.cpp",
+    "addons/port_kit/native/test/devjobs/run_test.sh",
+    "addons/port_kit/native/README.md",
+    "docs/code-map.md"
+   ],
+   "test": "python3 -W error -m unittest discover -s lift/spu; nix build ./nix#checks.x86_64-linux.devjobs",
+   "control": "With the previous gate writer and job_status the devjobs runner fails 4 of 20; 9 of the new job_status tests fail on the previous code.",
+   "semantics": "Gate results record build and records_digest; results without them count as unbound, so older results must be rerun.",
+   "limitation": "None recorded."
+  },
+  {
+   "id": "loom-6239108/F9",
+   "title": "A source rename can leave stale scene metadata",
+   "status": "not addressed",
+   "change": null,
+   "paths": [
+    "localbuild/derive/derive.py"
+   ],
+   "test": null,
+   "control": null,
+   "semantics": null,
+   "limitation": "Not fixed: the cache key holds content hashes and the unexpanded command, not the file names a converter sees. Rebuild name-sensitive steps with --force after a rename."
+  },
+  {
+   "id": "loom-6239108/F10",
+   "title": "A linked subdirectory silently disappears from folder hashes",
+   "status": "not addressed",
+   "change": null,
+   "paths": [
+    "localbuild/derive/derive.py"
+   ],
+   "test": null,
+   "control": null,
+   "semantics": null,
+   "limitation": "Not fixed: a directory link inside an input folder is skipped by the folder hash."
+  },
+  {
+   "id": "loom-6239108/F11",
+   "title": "A one-pixel difference passes a zero-tolerance 1080p comparison",
+   "status": "merged",
+   "change": "81880b3",
+   "paths": [
+    "fidelity/compare.py",
+    "fidelity/test_compare.py",
+    "fidelity/README.md"
+   ],
+   "test": "python3 -W error::ResourceWarning -m unittest discover -s fidelity",
+   "control": "A gate on the rounded values fails the same four new tests that fail on the previous code.",
+   "semantics": "report.json keeps the changed fraction and mean unrounded; only report.md rounds.",
+   "limitation": "None recorded."
+  },
+  {
+   "id": "loom-6239108/F12",
+   "title": "Reproducibility can pass with zero files",
+   "status": "merged",
+   "change": "218c845",
+   "paths": [
+    "localbuild/repro/repro.py",
+    "localbuild/repro/test_repro.py",
+    "localbuild/repro/README.md",
+    "localbuild/repro/test/weft_twice.sh"
+   ],
+   "test": "python3 -W error::ResourceWarning -m unittest discover -s localbuild/repro; nix build ./nix#checks.x86_64-linux.repro",
+   "control": "A verdict that never fails fails six of the new tests.",
+   "semantics": "The result schema is loom.repro-result/2 (pass, missing); more than one --include needs --require or --allow-empty.",
+   "limitation": "--require names globs: an output outside every required glob can still be missing from both sides."
+  },
+  {
+   "id": "loom-6239108/F13",
+   "title": "The benchmark can claim focus without measuring it",
+   "status": "merged",
+   "change": "065778b",
+   "paths": [
+    "capture/bench_report.py",
+    "capture/test_checks.py",
+    "capture/README.md"
+   ],
+   "test": "python3 -W error::ResourceWarning -m unittest discover -s capture",
+   "control": "An unchecked read of the focus count fails the new test in eight cases.",
+   "semantics": "Under --require-focus a missing or invalid unfocused_frames is a report error (exit 2).",
+   "limitation": "The count is what the bench recorded; the report cannot measure focus itself."
+  },
+  {
+   "id": "loom-6239108/F14",
+   "title": "A deterministic rebuild cannot repair a damaged generation",
+   "status": "merged",
+   "change": "e07367d",
+   "paths": [
+    "pack/store/generation.py",
+    "pack/store/test_generation.py",
+    "pack/store/README.md"
+   ],
+   "test": "python3 -W error::ResourceWarning -m unittest discover -s pack/store",
+   "control": "Keeping the damaged target fails the three new tests.",
+   "semantics": "A damaged generation is moved to store/quarantine/<identity>.<n> and replaced by the rebuild.",
+   "limitation": "Quarantined generations are kept until removed by hand."
+  },
+  {
+   "id": "loom-6239108/F15",
+   "title": "The toolchain probe can report a pin it did not verify",
+   "status": "merged",
+   "change": "7ff0eb5",
+   "paths": [
+    "localbuild/toolchain/toolchain.py",
+    "localbuild/toolchain/test/test_toolchain.py",
+    "localbuild/toolchain/README.md"
+   ],
+   "test": "python3 -W error -m unittest discover -s localbuild/toolchain/test",
+   "control": "A presence-only check (no revision) fails five of the new tests.",
+   "semantics": "The probe reports godot-cpp as verified, unverified, wrong or missing; only verified is ok.",
+   "limitation": "A fetched tree's files are not rehashed (the stamp records the archive hash); a git checkout is judged by HEAD, not by local edits."
+  },
+  {
+   "id": "loom-6239108/F16",
+   "title": "An empty decoder response hides the driver's actual error",
+   "status": "merged",
+   "change": "cf8b14f",
+   "paths": [
+    "addons/port_kit/native/test/lzma/test_lzma.py",
+    "addons/port_kit/native/README.md"
+   ],
+   "test": "nix build ./nix#checks.x86_64-linux.lzma",
+   "control": "An unchecked status line fails the two helper tests again, in four cases.",
+   "semantics": "None: the test helper only.",
+   "limitation": "Without LZMA_DRIVER the 16 decode tests skip; the 3 helper tests use fake drivers and always run."
+  }
+ ],
+ "release": "0.2.0"
+}

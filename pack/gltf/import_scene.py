@@ -5,7 +5,9 @@
 
 pack() reads the .gltf, checks every buffer, view and image against the export folder (relative local URIs only: no
 schemes, queries, absolute paths, dot-files, links or paths leaving the folder), refuses compressed or WebP exports,
-and writes a deterministic GLB: one buffer, views re-based, images embedded once each by content. import_scene() then
+and writes a deterministic GLB: one buffer, views re-based, images embedded once each by content. Per-instance colours
+in a node's extras.spindle_instance_colors (RGBA8, in a sidecar file or inline in base64, as Spindle exports them) are
+checked against their record and embedded the same way, the reference rewritten to name its view. import_scene() then
 loads that GLB in Godot through port_kit's viewer (a temporary project holding a copy of addons/port_kit and
 check_import.gd) and keeps it only when Godot reports visible geometry with no errors or leaks. The result is
 stored as FOLDER/<sha256>.glb; an existing object must match byte for byte. It prints Godot's one-line report (meshes,
@@ -14,6 +16,8 @@ Origin: rc-godot games/rc1/import_scene.py and check_import.gd (integration 0157
 output folder and Godot binary became arguments.
 """
 import argparse
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -27,6 +31,7 @@ from urllib.parse import unquote, urlsplit
 
 HERE = Path(__file__).resolve().parent
 ADDON = HERE.parent.parent/"addons"/"port_kit"
+INSTANCE_COLOURS = "spindle_instance_colors"
 
 
 def check(condition, message):
@@ -60,12 +65,70 @@ def image_type(data):
     raise ValueError("expected a PNG or JPEG texture")
 
 
+def instance_colours(base, ref):
+    """The RGBA8 bytes a node's spindle_instance_colors reference names: a run in a .bin sidecar beside the export
+    (file, offset, length) or inline base64 (data), whose length must be four bytes per vertex."""
+    check(isinstance(ref, dict), "instance colours: expected a reference object")
+    check(ref.get("format") == "RGBA8", "instance colours: expected RGBA8")
+    vertices = ref.get("vertices")
+    check(type(vertices) is int and vertices > 0, "instance colours: invalid vertex count")
+    check(("data" in ref) != ("file" in ref) and "bufferView" not in ref,
+          "instance colours: expected either a sidecar file or inline data")
+    if "data" in ref:
+        try:
+            data = base64.b64decode(ref["data"], validate=True)
+        except (TypeError, binascii.Error):
+            raise ValueError("instance colours: invalid base64") from None
+    else:
+        name = ref["file"]
+        check(isinstance(name, str) and name.lower().endswith(".bin"), "instance colours: expected a .bin sidecar")
+        for key in ("offset", "length"):
+            check(type(ref.get(key)) is int and ref[key] >= 0, f"instance colours: invalid {key}")
+        try:
+            item = dependency(base, name)
+        except OSError:
+            raise ValueError(f"instance colours: missing sidecar {name}") from None
+        with item.open("rb") as stream:
+            stream.seek(ref["offset"])
+            data = stream.read(ref["length"])
+        check(len(data) == ref["length"], f"instance colours: sidecar shorter than its reference ({name})")
+    check(len(data) == 4 * vertices, "instance colours: length does not match the vertex count")
+    return data
+
+
+def colour_references(doc):
+    """(node extras, reference) for every node carrying per-instance colours."""
+    for node in doc.get("nodes", []):
+        extras = node.get("extras")
+        if isinstance(extras, dict) and INSTANCE_COLOURS in extras:
+            yield extras, extras[INSTANCE_COLOURS]
+
+
+def check_glb(blob, base):
+    """A GLB's per-instance colours are complete: embedded views of four bytes per vertex, or sidecar and inline
+    references that resolve against base (a GLB export keeps its sidecar beside it)."""
+    check(len(blob) >= 20 and blob[:4] == b"glTF" and blob[16:20] == b"JSON", "expected a GLB")
+    size = struct.unpack_from("<I", blob, 12)[0]
+    doc = json.loads(blob[20:20+size])
+    check(isinstance(doc, dict) and isinstance(doc.get("nodes", []), list)
+          and all(isinstance(row, dict) for row in doc.get("nodes", [])), "invalid glTF records")
+    views = doc.get("bufferViews", [])
+    for _, ref in colour_references(doc):
+        if isinstance(ref, dict) and "bufferView" in ref:
+            index, vertices = ref["bufferView"], ref.get("vertices")
+            check(ref.get("format") == "RGBA8" and type(vertices) is int and vertices > 0
+                  and type(index) is int and 0 <= index < len(views) and isinstance(views[index], dict)
+                  and views[index].get("byteLength") == 4 * vertices, "instance colours: invalid embedded view")
+        else:
+            instance_colours(base, ref)
+
+
 def pack(source):
     source = source.resolve(strict=True)
     check(source.suffix.lower() == ".gltf", "expected a glTF Separate export")
     doc = json.loads(source.read_bytes())
     check(isinstance(doc, dict), "expected glTF object")
-    for key in ("buffers", "bufferViews", "images", "meshes"):
+    for key in ("buffers", "bufferViews", "images", "meshes", "nodes"):
         records = doc.get(key, [])
         check(isinstance(records, list) and all(isinstance(row, dict) for row in records),
               "invalid glTF records")
@@ -111,6 +174,15 @@ def pack(source):
             embedded[key] = len(views)
             views.append(dict(buffer=0, byteOffset=append(data), byteLength=len(data)))
         image.update(bufferView=embedded[key], mimeType=mime)
+
+    for extras, ref in colour_references(doc):
+        data = instance_colours(source.parent, ref)
+        key = b"colours" + hashlib.sha256(data).digest()
+        if key not in embedded:
+            embedded[key] = len(views)
+            views.append(dict(buffer=0, byteOffset=append(data), byteLength=len(data)))
+        extras[INSTANCE_COLOURS] = {k: v for k, v in ref.items() if k not in ("data", "file", "offset", "length")}
+        extras[INSTANCE_COLOURS]["bufferView"] = embedded[key]
 
     doc["buffers"] = [dict(byteLength=len(binary))]
     meta = json.dumps(doc, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()

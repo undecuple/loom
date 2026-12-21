@@ -31,9 +31,13 @@ if os.environ.get("LEAK"):
     lib += os.path.abspath(work).encode()
 if os.environ.get("STAMP"):
     lib += str(os.getpid()).encode()
-open(os.path.join(work, "project", "bin", "libport.so"), "wb").write(lib)
+if not os.environ.get("NOLIB"):
+    open(os.path.join(work, "project", "bin", "libport.so"), "wb").write(lib)
 open(os.path.join(work, "derived", ".cache.json"), "w").write(os.path.abspath(work))
 ''' % CHUNK
+
+# A build that makes only its folder.
+EMPTY_BUILD = "import os, sys\nos.makedirs(sys.argv[1])\n"
 
 
 def run(*argv):
@@ -143,6 +147,81 @@ class Repro(unittest.TestCase):
         self.assertEqual(rc, 2, out)
         rc, out = run("compare", os.path.join(self.dir, "nope"), self.dir)
         self.assertEqual(rc, 2, out)
+
+    def test_empty_folders_fail(self):
+        a, b = os.path.join(self.dir, "ea"), os.path.join(self.dir, "eb")
+        os.makedirs(a)
+        os.makedirs(b)
+        rc, out = run("compare", a, b)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("REPRO EMPTY", out)
+        rc, out = run("compare", a, b, "--allow-empty")        # an explicit opt-out still works
+        self.assertEqual(rc, 0, out)
+        self.assertIn("REPRO SAME 0 files", out)
+
+    def test_twice_with_builds_that_make_nothing_fails(self):
+        build = os.path.join(self.dir, "empty_build.py")
+        with open(build, "w") as f:
+            f.write(EMPTY_BUILD)
+        rc, out = run("twice", "--a", os.path.join(self.dir, "a"), "--b", os.path.join(self.dir, "x", "b"), "--",
+                      sys.executable, "-I", build, "{work}")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("REPRO EMPTY", out)
+
+    def test_mistyped_include_fails(self):
+        self.twice()
+        a, b = os.path.join(self.dir, "a"), os.path.join(self.dir, "second", "build-b")
+        rc, out = run("compare", a, b, "--include", "**/*.so")
+        self.assertEqual((rc, "REPRO SAME 1 files" in out), (0, True), out)
+        rc, out = run("compare", a, b, "--include", "**/*.os")  # planted: a typo selects nothing
+        self.assertEqual(rc, 1, out)
+        self.assertIn("REPRO EMPTY", out)
+        json_path = os.path.join(self.dir, "result.json")
+        run("compare", a, b, "--include", "**/*.os", "--json", json_path)
+        with open(json_path) as f:
+            doc = json.load(f)
+        self.assertEqual((doc["files"], doc["pass"]), (0, False))
+
+    def test_several_includes_need_required_outputs(self):
+        self.twice()
+        a, b = os.path.join(self.dir, "a"), os.path.join(self.dir, "second", "build-b")
+        rc, out = run("compare", a, b, "--include", "derived/lift/**", "--include", "project/**")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("--require", out)
+        rc, out = run("compare", a, b, "--include", "derived/lift/**", "--include", "project/**",
+                      "--require", "project/bin/*.so", "--require", "derived/lift/*.cpp")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("REPRO SAME 2 files", out)
+
+    def test_missing_library_on_both_sides_fails(self):
+        rc, out = self.twice("--include", "derived/lift/**", "--include", "project/**",
+                             "--require", "project/bin/*.so", NOLIB="1")  # planted: the library is never built
+        self.assertEqual(rc, 1, out)
+        self.assertIn("missing   project/bin/*.so: no file in A or B", out)
+        self.assertIn("REPRO MISSING 1 of 1 required outputs", out)
+
+    def test_required_output_in_a_fingerprint(self):
+        self.twice(NOLIB="1")
+        a, b = os.path.join(self.dir, "a"), os.path.join(self.dir, "second", "build-b")
+        fp = os.path.join(self.dir, "known-good.json")
+        rc, out = run("fingerprint", a, "--ignore", "derived/.cache.json", "--require", "project/bin/*.so",
+                      "--out", fp)
+        self.assertEqual(rc, 1, out)
+        self.assertFalse(os.path.exists(fp))
+        rc, out = run("fingerprint", a, "--ignore", "derived/.cache.json", "--out", fp)
+        self.assertEqual(rc, 0, out)
+        rc, out = run("compare", fp, b, "--ignore", "derived/.cache.json", "--require", "project/bin/*.so")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("REPRO MISSING", out)
+
+    def test_empty_fingerprint_is_refused(self):
+        empty = os.path.join(self.dir, "nothing")
+        os.makedirs(empty)
+        fp = os.path.join(self.dir, "empty.json")
+        rc, out = run("fingerprint", empty, "--out", fp)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("REPRO EMPTY", out)
+        self.assertFalse(os.path.exists(fp))
 
     def test_globs(self):
         self.assertTrue(repro.glob_re("derived/**").match("derived/lift/a.cpp"))

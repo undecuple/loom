@@ -167,6 +167,108 @@ bool flip_one(Record& r)
     return false;
 }
 
+/* SHA-256 (FIPS 180-4), for the identities a gate result carries: the executable that ran the job body and the
+ * record set it ran on. */
+struct Sha256 {
+    uint32_t h[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au, 0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+    uint8_t buf[64];
+    size_t n = 0;
+    uint64_t len = 0;
+    static uint32_t rotr(uint32_t x, int r) { return (x >> r) | (x << (32 - r)); }
+    void block(const uint8_t* p)
+    {
+        static const uint32_t k[64] = {
+            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+        uint32_t w[64];
+        for (int i = 0; i < 16; i++)
+            w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
+        for (int i = 16; i < 64; i++) {
+            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], x = h[7];
+        for (int i = 0; i < 64; i++) {
+            const uint32_t t1 = x + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + k[i] + w[i];
+            const uint32_t t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+            x = g;
+            g = f;
+            f = e;
+            e = d + t1;
+            d = c;
+            c = b;
+            b = a;
+            a = t1 + t2;
+        }
+        h[0] += a, h[1] += b, h[2] += c, h[3] += d, h[4] += e, h[5] += f, h[6] += g, h[7] += x;
+    }
+    void update(const void* data, size_t size)
+    {
+        const uint8_t* p = (const uint8_t*)data;
+        len += size;
+        while (size) {
+            const size_t t = std::min(size, sizeof buf - n);
+            std::memcpy(buf + n, p, t);
+            n += t, p += t, size -= t;
+            if (n == sizeof buf) block(buf), n = 0;
+        }
+    }
+    std::string hex()
+    {
+        const uint64_t bits = len * 8;
+        const uint8_t one = 0x80, zero = 0;
+        update(&one, 1);
+        while (n != 56) update(&zero, 1);
+        uint8_t l[8];
+        for (int i = 0; i < 8; i++) l[i] = (uint8_t)(bits >> (56 - 8 * i));
+        update(l, 8);
+        std::string o;
+        for (uint32_t v : h)
+            for (int i = 24; i >= 0; i -= 8) o += hexbyte((int)(v >> i));
+        return o;
+    }
+};
+
+/* "sha256:<hex>" of a file's bytes, or "" when it cannot be read. */
+std::string file_sha256(const std::string& path)
+{
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return "";
+    Sha256 s;
+    uint8_t b[1 << 16];
+    size_t got;
+    while ((got = std::fread(b, 1, sizeof b, f)) > 0) s.update(b, got);
+    const bool bad = std::ferror(f) != 0;
+    std::fclose(f);
+    return bad ? "" : "sha256:" + s.hex();
+}
+
+/* The record set's identity: the SHA-256 of its files' own "sha256:<hex>" lines, sorted, each ending in a newline.
+ * It depends on the records' bytes only (not their names, folders or order), so the plain run and both controls over
+ * the same records agree, and any added, removed or changed record changes it. */
+std::string records_sha256(const std::vector<std::string>& files)
+{
+    std::vector<std::string> lines;
+    for (const std::string& f : files) {
+        const std::string d = file_sha256(f);
+        lines.push_back(d.empty() ? "unreadable:" + f : d);
+    }
+    std::sort(lines.begin(), lines.end());
+    Sha256 s;
+    for (const std::string& l : lines) {
+        s.update(l.data(), l.size());
+        s.update("\n", 1);
+    }
+    return "sha256:" + s.hex();
+}
+
 } // namespace
 
 void register_adapter(const Adapter& a) { registry().push_back(a); }
@@ -232,10 +334,15 @@ std::string compare(const Record& rec, const Actual& act)
 
 /* One JSON result per gate or control run ("loom.gate-result/1"), for lift/spu/job_status.py: DIR/<unit>.json, or
  * DIR/<unit>.<control>.json, with the unit's characters outside [A-Za-z0-9._-] as '_'. Non-zero (and a message) when it
- * cannot be written: a result that was asked for and is missing must not look like a pass. */
+ * cannot be written: a result that was asked for and is missing must not look like a pass.
+ * Two identities bind a plain run and its controls into one set (job_status.py counts a gate only when all three
+ * match): "build", the SHA-256 of the executable the gate ran in, which holds the compiled job body (null when it
+ * cannot be read: /proc/self/exe is Linux's), and "records_digest", the record set's identity (records_sha256). */
 static int write_result(const std::string& dir, const std::string& unit, const std::string& control, bool pass,
-                        int records, int exact, int diff, int error, int trivial, int detected)
+                        int records, int exact, int diff, int error, int trivial, int detected,
+                        const std::string& records_digest)
 {
+    const std::string build = file_sha256("/proc/self/exe");
     std::string file;
     for (char c : unit) file += (std::isalnum((unsigned char)c) || c == '.' || c == '-' || c == '_') ? c : '_';
     if (!control.empty()) file += "." + control;
@@ -265,9 +372,11 @@ static int write_result(const std::string& dir, const std::string& unit, const s
         std::fprintf(f,
                      "{\"schema\": \"loom.gate-result/1\", \"unit\": \"%s\", \"key\": %s, \"control\": %s%s%s, "
                      "\"pass\": %s, \"records\": %d, \"exact\": %d, \"diff\": %d, \"error\": %d, \"trivial\": %d, "
-                     "\"detected\": %d, \"utc\": \"%s\"}\n",
+                     "\"detected\": %d, \"build\": %s%s%s, \"records_digest\": \"%s\", \"utc\": \"%s\"}\n",
                      unit_json.c_str(), key.c_str(), control.empty() ? "" : "\"", control.empty() ? "null" : control.c_str(),
-                     control.empty() ? "" : "\"", pass ? "true" : "false", records, exact, diff, error, trivial, detected, utc);
+                     control.empty() ? "" : "\"", pass ? "true" : "false", records, exact, diff, error, trivial, detected,
+                     build.empty() ? "" : "\"", build.empty() ? "null" : build.c_str(), build.empty() ? "" : "\"",
+                     records_digest.c_str(), utc);
         if (std::ferror(f)) rc = -1;
         if (std::fclose(f) != 0) rc = -1;
         if (rc == 0 && std::rename(tmp.c_str(), path.c_str()) != 0) rc = -1;
@@ -323,6 +432,7 @@ int gate_main(int argc, char** argv)
         std::fprintf(stderr, "unknown control %s\n", control.c_str());
         return 2;
     }
+    const std::string digest = result_dir.empty() ? std::string() : records_sha256(files);
     int exact = 0, diff = 0, error = 0, trivial = 0, detected = 0, considered = 0;
     for (const std::string& f : files) {
         Record rec;
@@ -373,13 +483,13 @@ int gate_main(int argc, char** argv)
         std::printf("CONTROL %s %s %s detected=%d/%d trivial=%d\n", control.c_str(), unit.c_str(), pass ? "PASS" : "FAIL",
                     detected, considered, trivial);
         if (!result_dir.empty() &&
-            write_result(result_dir, unit, control, pass, considered, exact, diff, error, trivial, detected))
+            write_result(result_dir, unit, control, pass, considered, exact, diff, error, trivial, detected, digest))
             return 1;
         return pass ? 0 : 1;
     }
     const int n = exact + diff + error;
     const bool pass = n > 0 && diff == 0 && error == 0;
-    if (!result_dir.empty() && write_result(result_dir, unit, control, pass, n, exact, diff, error, trivial, detected))
+    if (!result_dir.empty() && write_result(result_dir, unit, control, pass, n, exact, diff, error, trivial, detected, digest))
         return 1;
     if (pass) {
         std::printf("GATE %s PASS records=%d\n", unit.c_str(), n);

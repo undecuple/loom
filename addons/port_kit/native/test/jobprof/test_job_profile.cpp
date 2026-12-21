@@ -1,6 +1,7 @@
 // The job profiler (pk_jobprof_*, spurs/pk_job_registry.*) on synthetic jobs and a synthetic guest memory: off by
 // default; per key and per frame calls, time, longest call, bytes in and out, atomics, queue wait and errors; the
-// bounded history; counts exact from four threads; the counting io forwards every member and keeps NULL ones NULL;
+// bounded history; counts exact from four threads; the counting io forwards every member (the test decrementer
+// source included, with the caller's own user pointer and return codes) and keeps NULL ones NULL;
 // the JSON dump. Prints "PASS name" / "FAIL name" per check and "JOBPROF checks=N fails=M"; exit 0 only when every
 // check passes. -DPK_PROF_PLANT plants a wrong expectation; -DPK_PROF_NO_TIMING skips the overhead bound (sanitizer
 // builds). Usage: test_job_profile [DUMP.json]   (writes the profile there for the reader test)
@@ -84,15 +85,24 @@ static int small_body(const pk_job_args*, const pk_job_io* io)
 }
 // Records which io members it was given (NULL or not) and whether the forwarded log reaches the caller.
 static int g_probe_bits = 0;
+static int g_probe_dec_rc = 0;       // dec_read's return code, plus 16 x dec_write's
+static uint32_t g_probe_dec_value = 0; // the value dec_read gave
+static void* g_probe_user = nullptr;   // the user pointer the caller's dec_read and dec_write expect
 static int probe_body(const pk_job_args*, const pk_job_io* io)
 {
     g_probe_bits = (io->get ? 1 : 0) | (io->put ? 2 : 0) | (io->atomic_cas_be32 ? 4 : 0) |
                    (io->event_flag_set ? 8 : 0) | (io->submit ? 16 : 0) | (io->log ? 32 : 0) |
-                   (io->atomic_cas_be64 ? 64 : 0);
+                   (io->atomic_cas_be64 ? 64 : 0) | (io->dec_read ? 128 : 0) | (io->dec_write ? 256 : 0);
     if (io->atomic_cas_be64) {
         uint64_t old = 0;
         io->atomic_cas_be64(io->user, kBase, 0, 0, &old);
     }
+    if (io->dec_read) {
+        uint32_t v = 0;
+        g_probe_dec_rc = io->dec_read(io->user, &v);
+        g_probe_dec_value = v;
+    }
+    if (io->dec_write) g_probe_dec_rc += 16 * io->dec_write(io->user, 0x1234);
     pk_job_logf(io, "probe says \"hi\"");
     return PK_JOB_OK;
 }
@@ -220,9 +230,23 @@ int main(int argc, char** argv)
         *old = e;
         return 0;
     };
+    // The test decrementer source: forwarded with the caller's own user pointer, and its return codes kept.
+    g_probe_user = &logged;
+    full.dec_read = [](void* u, uint32_t* v) {
+        if (u != g_probe_user) return 9;
+        *v = 0xFEEDu;
+        return 3;
+    };
+    full.dec_write = [](void* u, uint32_t v) {
+        if (u != g_probe_user) return 9;
+        ((Logged*)u)->text += "dec=" + std::to_string(v) + ";";
+        return 2;
+    };
     run(kProbe, &full);
-    CHECK("counting io: every member forwarded", g_probe_bits == 127);
-    CHECK("counting io: the log reaches the caller", logged.text == "probe says \"hi\"");
+    CHECK("counting io: every member forwarded", g_probe_bits == 511);
+    CHECK("counting io: the log reaches the caller", logged.text == "dec=4660;probe says \"hi\"");
+    CHECK("counting io: the decrementer source gets the caller's user and keeps its return codes",
+          g_probe_dec_value == 0xFEEDu && g_probe_dec_rc == 3 + 16 * 2);
     pk_job_io bare{};
     bare.user = &g;
     bare.get = g.io.get;

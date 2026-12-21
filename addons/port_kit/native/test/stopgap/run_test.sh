@@ -10,6 +10,8 @@
 #   - test_stopgap_dec: the test decrementer source (io->dec_read / dec_write), built with -DPK_SG_TEST_DECREMENTER
 #     (served reads, named differences, the gate's "in.dec" end to end, the capture wrapper) and without it (a player
 #     build: a source on the io is a named fatal), plus a planted build and the test build under ASan and UBSan;
+#     both builds again with -DPK_SG_TEST_PROFILED (registry frozen, job profiler on): profiling must not change a
+#     replay (every captured read served) nor let a source into a player build;
 #   - the first two built with -DPK_STOPGAP_PLANT (a wrong expectation), which must FAIL; the lock-line test built
 #     with each planted adapter fault, which must FAIL: stores without the stripe (PK_STOPGAP_PLANT_UNLOCKED), a
 #     doubleword as two word CASes (PK_STOPGAP_PLANT_PER_WORD), no line compare (PK_STOPGAP_PLANT_NO_COMPARE);
@@ -49,6 +51,8 @@ build test_lockline_tsan -g -O1 -fsanitize=thread "$HERE/test_stopgap_lockline.c
 DEV=("$NATIVE"/devjobs/pk_jrec.cpp "$NATIVE"/devjobs/pk_gate.cpp "$NATIVE"/devjobs/pk_capture.cpp)
 build test_dec -DPK_SG_TEST_DECREMENTER "$HERE/test_stopgap_dec.cpp" "${DEV[@]}"
 build test_dec_player "$HERE/test_stopgap_dec.cpp" "${DEV[@]}"
+build test_dec_prof -DPK_SG_TEST_DECREMENTER -DPK_SG_TEST_PROFILED "$HERE/test_stopgap_dec.cpp" "${DEV[@]}"
+build test_dec_player_prof -DPK_SG_TEST_PROFILED "$HERE/test_stopgap_dec.cpp" "${DEV[@]}"
 build test_dec_plant -DPK_SG_TEST_DECREMENTER -DPK_STOPGAP_PLANT "$HERE/test_stopgap_dec.cpp" "${DEV[@]}"
 build test_dec_asan -DPK_SG_TEST_DECREMENTER -g -fsanitize=address,undefined -fno-sanitize-recover=all "$HERE/test_stopgap_dec.cpp" "${DEV[@]}"
 for plant in UNLOCKED PER_WORD NO_COMPARE; do
@@ -66,6 +70,8 @@ for plant in UNLOCKED PER_WORD NO_COMPARE; do
 done
 if "$BUILD/test_dec" > "$BUILD/dec.log"; then pass "decrementer: $(tail -1 "$BUILD/dec.log")"; else grep FAIL "$BUILD/dec.log"; fail "decrementer"; fi
 if "$BUILD/test_dec_player" > "$BUILD/dec-player.log"; then pass "decrementer: $(tail -1 "$BUILD/dec-player.log")"; else grep FAIL "$BUILD/dec-player.log"; fail "decrementer player build"; fi
+if "$BUILD/test_dec_prof" > "$BUILD/dec-prof.log"; then pass "decrementer, profiling on: $(tail -1 "$BUILD/dec-prof.log")"; else grep -E 'FAIL|profiler:' "$BUILD/dec-prof.log"; fail "decrementer, profiling on"; fi
+if "$BUILD/test_dec_player_prof" > "$BUILD/dec-player-prof.log"; then pass "decrementer, profiling on: $(tail -1 "$BUILD/dec-player-prof.log")"; else grep -E 'FAIL|profiler:' "$BUILD/dec-player-prof.log"; fail "decrementer player build, profiling on"; fi
 if "$BUILD/test_dec_plant" > "$BUILD/dec-plant.log"; then fail "decrementer: planted check not detected"; else pass "decrementer: planted check detected: $(tail -1 "$BUILD/dec-plant.log")"; fi
 for san in test_dec_asan test_stopgap_asan test_atomics_asan test_atomics_tsan test_lockline_asan test_lockline_tsan; do
     if "$BUILD/$san" > "$BUILD/$san.log" 2>&1; then pass "$san: $(tail -1 "$BUILD/$san.log")"; else tail -30 "$BUILD/$san.log"; fail "$san"; fi

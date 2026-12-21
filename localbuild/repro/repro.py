@@ -2,9 +2,10 @@
 """Reproducible-build check: two builds from the same dump must give byte-identical output, so a player's build can be
 compared with a known-good one and bugs can't hide in build differences.
 
-    repro.py twice --a DIR --b DIR [--include GLOB ...] [--ignore GLOB ...] [--json FILE] -- BUILD COMMAND ...
-    repro.py compare A B [--include GLOB ...] [--ignore GLOB ...] [--json FILE]
-    repro.py fingerprint DIR [--include GLOB ...] [--ignore GLOB ...] [--out FILE]
+    repro.py twice --a DIR --b DIR [FILTERS] [--json FILE] -- BUILD COMMAND ...
+    repro.py compare A B [FILTERS] [--json FILE]
+    repro.py fingerprint DIR [FILTERS] [--out FILE]
+    FILTERS: [--include GLOB ...] [--ignore GLOB ...] [--require GLOB ...] [--allow-empty]
 
 twice runs the build command once per folder, with every "{work}" in it replaced by that folder (DIR A, then DIR B;
 neither may exist yet, and the two should have different names and depths, so a path that leaks into the output
@@ -12,21 +13,26 @@ shows up), then compares them. The folders are kept.
 
 compare takes two build folders, or a folder and a fingerprint file (or two fingerprints). Files are matched by their
 path inside the folder; --include limits the comparison to matching paths (default: everything) and --ignore leaves
-paths out (a build system's own files, caches keyed by absolute paths). Globs use "/" and "**" spans folders. For
-each difference it says:
+paths out (a build system's own files, caches keyed by absolute paths). Globs use "/" and "**" spans folders.
+--require names an output that must exist: each one must match a compared path on both sides (and in a fingerprint
+when it is written). With more than one --include, at least one --require is needed, so a mistyped pattern or a
+missing output can't hide behind the others. A selection of no files fails (REPRO EMPTY) unless --allow-empty is
+given: two empty folders, or a mistyped --include, prove nothing. For each difference it says:
   - only in A / only in B;
   - a differing lift source (ppu_recomp*.cpp/.c/.h and other C/C++ files): the functions that differ, by name, through
     lift/diff;
   - a differing binary or other file: its size in each, the first differing byte, and whether it holds its own build
     folder's path (a path leak: the player's folder inside the library, and the usual cause of a difference).
-The folder roots are never printed; they read <A> and <B>. Prints REPRO SAME <n> files or REPRO DIFFERS <k> of <n>.
+The folder roots are never printed; they read <A> and <B>. Prints REPRO SAME <n> files, REPRO DIFFERS <k> of <n>,
+REPRO MISSING <k> of <n> required outputs or REPRO EMPTY; --json writes loom.repro-result/2.
 
 fingerprint writes the SHA-256 and size of every compared file (schema loom.repro-fingerprint/1), to compare a
 player's build with a known-good one later. The hashes come from the player's game, so the file stays out of git:
 the default is local/repro-fingerprint.json, and a path git tracks, or one inside a work tree that git doesn't
 ignore, is refused.
 
-Exit 0 when the same (or after fingerprint), 1 when they differ or a build fails, 2 on bad usage. Standard library
+Exit 0 when the same (or after fingerprint), 1 when they differ, a required output is missing, nothing was selected
+or a build fails, 2 on bad usage. Standard library
 only; the compared folders are only read.
 """
 import argparse
@@ -45,6 +51,7 @@ import lift_diff  # noqa: E402
 from override_check import untracked_problem  # noqa: E402
 
 SCHEMA = "loom.repro-fingerprint/1"
+RESULT_SCHEMA = "loom.repro-result/2"
 DEFAULT_FINGERPRINT = os.path.join("local", "repro-fingerprint.json")
 SOURCE_EXT = (".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".inc")
 
@@ -203,23 +210,57 @@ def compare(a, b):
     return rows, len(names_a | names_b)
 
 
-def report(rows, total, json_path=None):
+def missing_required(required, sides):
+    """[(glob, [side labels])] for each required glob that matches no compared path on some side."""
+    missing = []
+    for g in required:
+        p = glob_re(g)
+        absent = [label for label, names in sides if not any(p.match(n) for n in names)]
+        if absent:
+            missing.append((g, absent))
+    return missing
+
+
+def verdict(total, missing, n_required, allow_empty):
+    """The failing result line for an empty selection or a missing required output, or None."""
+    for g, absent in missing:
+        print(f"  missing   {g}: no file in {' or '.join(absent)}")
+    if not total and not allow_empty:
+        return "REPRO EMPTY 0 files selected: check --include and --ignore (or pass --allow-empty)"
+    if missing:
+        return f"REPRO MISSING {len(missing)} of {n_required} required outputs"
+    return None
+
+
+def report(rows, total, json_path=None, missing=(), n_required=0, allow_empty=False):
     for rel, kind, detail in rows[:200]:
         print(f"  {kind:9} {rel}" + (f": {detail}" if detail else ""))
     if len(rows) > 200:
         print(f"  ... and {len(rows) - 200} more")
-    print(f"REPRO DIFFERS {len(rows)} of {total}" if rows else f"REPRO SAME {total} files")
+    failed = verdict(total, missing, n_required, allow_empty)
+    print(failed or (f"REPRO DIFFERS {len(rows)} of {total}" if rows else f"REPRO SAME {total} files"))
+    ok = not failed and not rows
     if json_path:
         with open(json_path, "w", encoding="utf-8") as f:
-            json.dump({"schema": "loom.repro-result/1", "files": total,
+            json.dump({"schema": RESULT_SCHEMA, "pass": ok, "files": total,
+                       "missing": [{"glob": g, "sides": absent} for g, absent in missing],
                        "differences": [{"path": r, "kind": k, "detail": d} for r, k, d in rows]}, f, indent=1)
             f.write("\n")
-    return 1 if rows else 0
+    return 0 if ok else 1
+
+
+def compare_sides(a, b, args):
+    rows, total = compare(a, b)
+    missing = missing_required(args.require, [("A", a.names()), ("B", b.names())])
+    return report(rows, total, args.json, missing, len(args.require), args.allow_empty)
 
 
 def add_filters(p):
     p.add_argument("--include", action="append", default=[], metavar="GLOB")
     p.add_argument("--ignore", action="append", default=[], metavar="GLOB")
+    p.add_argument("--require", action="append", default=[], metavar="GLOB",
+                   help="an output that must exist on each side (needed with more than one --include)")
+    p.add_argument("--allow-empty", action="store_true", help="accept a selection of no files")
 
 
 def main(argv=None):
@@ -247,6 +288,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     wanted = selector(a.include, a.ignore)
     try:
+        if len(a.include) > 1 and not a.require:
+            raise UsageError("more than one --include: name the outputs that must exist with --require GLOB")
         if a.mode == "twice":
             if not command or not any("{work}" in x for x in command):
                 raise UsageError("twice needs a build command after --, with {work} where the folder goes")
@@ -260,17 +303,20 @@ def main(argv=None):
                 if r.returncode != 0:
                     print(f"REPRO FAIL build {label} exited {r.returncode}")
                     return 1
-            rows, total = compare(Side(a.a, wanted), Side(a.b, wanted))
-            return report(rows, total, a.json)
+            return compare_sides(Side(a.a, wanted), Side(a.b, wanted), a)
         if a.mode == "compare":
-            rows, total = compare(Side(a.a, wanted), Side(a.b, wanted))
-            return report(rows, total, a.json)
+            return compare_sides(Side(a.a, wanted), Side(a.b, wanted), a)
         why = untracked_problem(a.out, what="the fingerprint holds hashes of the game's build output")
         if why:
             raise UsageError(why)
         if not os.path.isdir(a.dir):
             raise UsageError(f"{a.dir}: not a folder")
         files = walk(a.dir, wanted)
+        failed = verdict(len(files), missing_required(a.require, [("the folder", files)]), len(a.require),
+                         a.allow_empty)
+        if failed:
+            print(failed + "; no fingerprint written")
+            return 1
         doc = {"schema": SCHEMA, "files": {rel: {"sha256": sha256(p), "size": os.path.getsize(p)}
                                            for rel, p in files.items()}}
         os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)

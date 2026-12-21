@@ -7,7 +7,12 @@
 #     planted-fault build (-DPK_JOB_NEGCTL) must FAIL the gate;
 #   - an empty record set must FAIL (nothing proven is not a pass);
 #   - the job status table (lift/spu/job_status.py) over the gates' result files and `devjobs manifest`: PASS with
-#     every result, FAIL once a control's result is missing or a stopgap appears without an allow entry.
+#     every result, FAIL once a control's result is missing or a stopgap appears without an allow entry;
+#   - the identities each result carries, checked independently with Python's hashlib: `build` is the SHA-256 of the
+#     devjobs executable, `records_digest` that of the record files' sorted SHA-256 lines, the same for a gate and its
+#     controls. Then reruns into a copy of the results folder: a plain run on another record set, and one from a
+#     rebuilt executable (a byte appended), must each FAIL the job status with the stale controls named; running
+#     both controls on the new record set makes that job pass again.
 # Prints one line per step and "DEVJOBS PASS checks=N" or "DEVJOBS FAIL ..."; exit 0 only on PASS.
 #   addons/port_kit/native/test/devjobs/run_test.sh        (CXX defaults to clang++)
 set -uo pipefail
@@ -68,6 +73,48 @@ if out="$(status --manifest "$WORK/manifest.json" --results "$WORK/results")"; t
 mv "$WORK/flip2.json" "$WORK/results/job_2.flip.json"
 sed 's/"native"\]/"stopgap"]/' "$WORK/manifest.json" > "$WORK/stopgap.json"
 if out="$(status --manifest "$WORK/stopgap.json")"; then fail "job status passed with unallowed stopgaps"; else pass "job status fails on an unexpected stopgap: $(grep -c 'unexpected stopgap' <<< "$out") found"; fi
+
+# The identities, against an independent digest.
+if python3 - "$WORK/results" "$BUILD/devjobs" "$WORK/rec/sum" <<'PY2'
+import glob, hashlib, json, os, sys
+res, exe, recs = sys.argv[1:]
+def sha(path):
+    with open(path, "rb") as f:
+        return "sha256:" + hashlib.sha256(f.read()).hexdigest()
+lines = sorted(sha(p) for p in glob.glob(os.path.join(recs, "*.pkjr")))
+want = (sha(exe), "sha256:" + hashlib.sha256("".join(l + "\n" for l in lines).encode()).hexdigest())
+for name in ("job_1.json", "job_1.flip.json", "job_1.noop.json"):
+    with open(os.path.join(res, name)) as f:
+        r = json.load(f)
+    got = (r.get("build"), r.get("records_digest"))
+    if got != want:
+        sys.exit(f"{name}: {got} != {want}")
+print(f"{len(lines)} records")
+PY2
+then pass "result identities match an independent SHA-256 (devjobs executable, record set)"; else fail "result identities"; fi
+# Reruns into a copy of the results folder (the same file names, overwritten): one second later, so the reruns are
+# the newest results.
+cp -r "$WORK/results" "$WORK/rerun"
+mkdir -p "$WORK/rec/sum1"
+cp "$(ls "$WORK/rec/sum"/*.pkjr | head -1)" "$WORK/rec/sum1/"
+cp "$BUILD/devjobs" "$BUILD/devjobs_rebuilt"
+printf '\0' >> "$BUILD/devjobs_rebuilt"
+sleep 1
+"$BUILD/devjobs" gate job:1 "$WORK/rec/sum1" --quiet --result-dir "$WORK/rerun" > /dev/null
+"$BUILD/devjobs_rebuilt" gate job:2 "$WORK/rec/scale" --quiet --result-dir "$WORK/rerun" > /dev/null
+out="$(status --manifest "$WORK/manifest.json" --results "$WORK/rerun" --require-all)"
+if grep -q 'Demo.Sum: native body without a passing gate (gate stale: flip, noop from another record set)' <<< "$out" &&
+   grep -q 'Demo.Scale: native body without a passing gate (gate stale: flip, noop from another build of the body)' <<< "$out" &&
+   grep -q 'native_gated=0' <<< "$out" && tail -1 <<< "$out" | grep -q 'JOBS FAIL'; then
+    pass "job status refuses old controls for a new record set and for a rebuilt body"
+else echo "$out"; fail "job status took old controls for a rerun"; fi
+for c in flip noop; do "$BUILD/devjobs" gate job:1 "$WORK/rec/sum1" --quiet --control $c --result-dir "$WORK/rerun" > /dev/null; done
+out="$(python3 -B "$REPO/lift/spu/job_status.py" --layout "$WORK/layout.json" --titles "$WORK/titles.json" --manifest "$WORK/manifest.json" --results "$WORK/rerun")"
+if grep -q '^00:000001  native      gate pass' <<< "$out" && grep -q 'native_gated=1' <<< "$out"; then
+    pass "a complete set on the new record set passes again: $(grep '^00:000001' <<< "$out" | tr -s ' ')"
+else echo "$out"; fail "a complete rerun did not pass"; fi
+sed 's/"abi": [0-9]*/"abi": 99/' "$WORK/manifest.json" > "$WORK/abi99.json"
+if out="$(status --manifest "$WORK/abi99.json" --results "$WORK/results")"; then fail "job status passed a manifest of another ABI"; else pass "job status refuses another ABI: $(grep -c 'job ABI 99' <<< "$out") problem"; fi
 
 if [ $fails -eq 0 ]; then echo "DEVJOBS PASS checks=$checks"; exit 0; fi
 echo "DEVJOBS FAIL $fails/$checks"; exit 1

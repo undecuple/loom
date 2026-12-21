@@ -12,7 +12,16 @@ Inputs:
               (a fixed answer that was reviewed, with a note saying why it is right);
   --syscalls  optional "loom.syscalls-used/1", {"syscalls": [numbers]}: the syscall numbers the lifted code makes;
   --fatal     optional: a boot run's fatal report file. Its first line naming import-unresolved or
-              syscall-unimplemented is shown, and any NID in it is marked in the table.
+              syscall-unimplemented is shown, and the import or syscall it names is marked in the table.
+
+The fatal line is read by its typed fields only, because the same line also carries addresses (registers, return
+addresses) that look like NIDs:
+  import-unresolved      "NID 0x12345678" anywhere after the kind (the port runtime's own wording), or else the
+                         field right after the kind: "import-unresolved: cellFs 0x12345678" (an optional module name,
+                         then 0x and eight hex digits);
+  syscall-unimplemented  "syscall 988" anywhere after the kind, or else "syscall-unimplemented: 988".
+A line with more than one different value in its typed field (a load-time report listing every missing NID, say), or
+with none, is shown as "fatal unparsed" with the reason, and nothing is marked: the table never guesses.
 
 A missing import or syscall stays fatal in the game: the port refuses to start, or stops with a report the first time
 the guest calls it. There is no log-and-continue mode, here or in the game. This table shows the same gaps before
@@ -85,15 +94,44 @@ def load_registry(path, problems):
     return data.get("title"), imports, syscalls
 
 
+# Typed fields of a fatal line, after its kind: the runtime's labelled field first, then the field right after the kind.
+FATAL_FIELDS = {
+    "import-unresolved": (re.compile(r"\bNID\s+0x([0-9A-Fa-f]{1,8})\b"),
+                          re.compile(r"^:?\s+(?:[A-Za-z_][\w.]*\s+)?0x([0-9A-Fa-f]{8})\b"), 16),
+    "syscall-unimplemented": (re.compile(r"\bsyscall\s+([0-9]+)\b"), re.compile(r"^:?\s+([0-9]+)\b"), 10),
+}
+
+
+def parse_fatal(line):
+    """{"kind", "line", "nids", "syscalls", "unparsed"} of one fatal line; unparsed is None or why nothing is marked."""
+    kind = next(k for k in FATAL_KINDS if k in line)
+    labelled, positional, base = FATAL_FIELDS[kind]
+    rest = line[line.index(kind) + len(kind):]
+    values = {int(m, base) for m in labelled.findall(rest)}
+    if not values:
+        m = positional.match(rest)
+        values = {int(m.group(1), base)} if m else set()
+    out = {"kind": kind, "line": line[:400], "nids": [], "syscalls": [], "unparsed": None}
+    what = "an NID" if kind == "import-unresolved" else "a syscall number"
+    if len(values) > 1:
+        out["unparsed"] = f"{len(values)} different values where the line names {what}: ambiguous, nothing marked"
+    elif not values:
+        out["unparsed"] = f"no typed field with {what} after {kind}"
+    elif kind == "import-unresolved":
+        out["nids"] = sorted(values)
+    elif max(values) < 1024:
+        out["syscalls"] = sorted(values)
+    else:
+        out["unparsed"] = f"syscall number {max(values)} is not 0..1023"
+    return out
+
+
 def first_fatal(path):
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             for line in f:
                 if any(k in line for k in FATAL_KINDS):
-                    line = line.strip()
-                    kind = next(k for k in FATAL_KINDS if k in line)
-                    nids = {int(m, 16) for m in re.findall(r"0x([0-9A-Fa-f]{8})\b", line)}
-                    return {"kind": kind, "line": line[:400], "nids": sorted(nids)}
+                    return parse_fatal(line.strip())
     except OSError as e:
         raise InputError(f"{path}: {e}") from None
     return None
@@ -117,6 +155,7 @@ def build(args):
             raise InputError(f"{args.syscalls}: syscall numbers must be 0..1023")
     fatal = first_fatal(args.fatal) if args.fatal else None
     fatal_nids = set(fatal["nids"]) if fatal else set()
+    fatal_syscalls = set(fatal["syscalls"]) if fatal else set()
 
     rows = []
     for imp in table.get("imports", []):
@@ -135,7 +174,7 @@ def build(args):
         reg = sys_rows.get(number)
         status = reg["status"] if reg and reg.get("status") in STATUSES else ("missing" if not reg else "bad")
         rows.append({"what": "syscall", "module": "lv2", "id": str(number), "name": reg.get("name") if reg else None,
-                     "status": status, "in_fatal": False})
+                     "status": status, "in_fatal": number in fatal_syscalls})
         if status == "missing":
             problems.append(f"syscall {number}: missing (no handler row)")
 
@@ -182,6 +221,8 @@ def main(argv=None):
         print(f"PROBLEM {p}")
     if status["fatal"]:
         print(f"FIRST FATAL {status['fatal']['kind']}: {status['fatal']['line']}")
+        if status["fatal"]["unparsed"]:
+            print(f"FIRST FATAL unparsed: {status['fatal']['unparsed']}")
     elif args.fatal:
         print("FIRST FATAL none (no import or syscall report in the file)")
     print("IMPORTS " + str(status["title"]) + " " + " ".join(f"{k}={v}" for k, v in status["counts"].items()))

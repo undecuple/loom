@@ -413,10 +413,11 @@ int pk_lzma_decode(pk_lzma* d, const uint8_t* in, size_t* in_len, uint8_t* out, 
             } else if (r == PK_LZMA_DONE) {
                 d->phase = END;
                 d->result = PK_LZMA_DONE;
-            } else if (r == PK_LZMA_MORE && last && d->buf_pos == d->buf_len && !d->pending &&
-                       !(size_known(d) && remaining(d) == 0)) {
-                r = fail(d, PK_LZMA_ERR_TRUNCATED, "the input ends inside the stream");
             }
+            /* Input used up before the declared size is not truncation by itself: the last symbols of a stream
+             * without an end marker can decode from bytes the range coder already holds. A real read past the end
+             * sets input_short above. Each symbol outputs at least one byte (or a match) or ends the stream, so
+             * the loop still ends. */
         }
         if (r != PK_LZMA_MORE) break;
     }

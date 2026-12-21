@@ -138,6 +138,40 @@ class BenchReportTest(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertEqual(quiet(bench_report.main, self.save(run_fixture(**change)), *common), 1)
 
+    def test_require_focus_needs_a_valid_count(self):
+        """--require-focus measures focus or refuses: a missing, null or impossible count can't pass."""
+        args = ["--target-ms", "16.7", "--require-focus"]
+        fast = dict(interval_ms=(10.0,), views=1, samples=10)
+        self.assertEqual(quiet(bench_report.main, self.save(run_fixture(**fast, unfocused_frames=0)), *args), 0)
+        self.assertEqual(quiet(bench_report.main, self.save(run_fixture(**fast, unfocused_frames=1)), *args), 1)
+        self.assertEqual(quiet(bench_report.main, self.save(run_fixture(**fast, unfocused_frames=10)), *args), 1)
+        missing = run_fixture(**fast)
+        del missing["unfocused_frames"]
+        bad = {"missing": missing}
+        for label, value in (("null", None), ("negative", -1), ("over the sampled frames", 11), ("text", "0"),
+                             ("fraction", 0.5), ("boolean", False)):
+            bad[label] = run_fixture(**fast, unfocused_frames=value)
+        for label, run in bad.items():
+            with self.subTest(case=label):
+                err = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                    status = bench_report.main([self.save(run, "focus.json"), *args])
+                self.assertEqual(status, 2, label)
+                self.assertIn("unfocused_frames", err.getvalue())
+        # Two views of 10 samples: up to 20 sampled frames can be counted.
+        two = run_fixture(interval_ms=(10.0,), views=2, samples=10, unfocused_frames=20)
+        self.assertEqual(quiet(bench_report.main, self.save(two), *args), 1)
+        two["unfocused_frames"] = 21
+        self.assertEqual(quiet(bench_report.main, self.save(two), *args), 2)
+
+    def test_older_reports_still_work_for_timing(self):
+        """Without --require-focus a report that predates the focus count is still read."""
+        old = run_fixture(interval_ms=(10.0,), views=1, samples=10)
+        del old["unfocused_frames"]
+        self.assertEqual(quiet(bench_report.main, self.save(old), "--target-ms", "16.7"), 0)
+        old["unfocused_frames"] = None
+        self.assertEqual(quiet(bench_report.main, self.save(old), "--target-ms", "16.7"), 0)
+
     def test_markdown_output(self):
         md = os.path.join(self.dir.name, "r.md")
         quiet(bench_report.main, self.save(run_fixture()), "--markdown", md)

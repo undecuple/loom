@@ -39,6 +39,13 @@ eval "$(python3 localbuild/toolchain/toolchain.py env)"      # PATH, CC, CXX, PO
 python3 localbuild/toolchain/toolchain.py probe --compile    # and a C++ test compile, link and run
 ```
 
+- `probe` reports godot-cpp in the root apart from the compiler: whether it is a godot-cpp source tree
+  (`CMakeLists.txt`, `binding_generator.py`, `include/godot_cpp/`, `src/` and `gdextension/extension_api*.json`),
+  and whether its revision is the pin (a git checkout's `HEAD`, or the stamp `fetch` writes, with its archive
+  hash). A tree with neither a `.git` nor a stamp is reported `revision unverified`, and a recorded revision other
+  than the pin fails; both make `probe` exit 1. `--compile` compiles, links and runs a test program with the found
+  compiler only: godot-cpp itself is compiled by the port's build ([`localbuild/gdext`](../gdext)), whose CMake
+  checks the same revision records.
 - Blender is optional, for ports that run [Spindle](https://github.com/undecuple/spindle) headless as a build
   step: `fetch --with blender` (or `--only blender`), and `probe --with blender`. It runs as a separate program and
   nothing of it is compiled into a port. On macOS its disk image is unpacked with `hdiutil` and `ditto`.

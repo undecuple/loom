@@ -1,6 +1,7 @@
 """import_scene.py on a synthetic export: packing, Godot's verification, idempotent storage and refusals.
 
 The Godot cases need godot on PATH (the flake's gltf check); without it they are skipped and the packing cases run."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,20 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from import_scene import import_scene, pack  # noqa: E402
 
 GODOT = shutil.which("godot")
+SIDECAR = "model.instance-colors.bin"
+RED = bytes((255, 0, 0, 255)) * 3
+BLUE = bytes((0, 0, 255, 128)) * 3
+
+
+def unpack(blob):
+    """The JSON and BIN chunks of a GLB."""
+    size = struct.unpack_from("<I", blob, 12)[0]
+    return json.loads(blob[20:20+size]), blob[28+size:]
+
+
+def view_bytes(meta, binary, index):
+    view = meta["bufferViews"][index]
+    return binary[view["byteOffset"]:view["byteOffset"]+view["byteLength"]]
 
 
 def png(width=4, height=4, rgba=(200, 120, 40, 255)):
@@ -55,6 +70,22 @@ class ImportTest(unittest.TestCase):
 
     def write(self):
         self.path.write_text(json.dumps(self.doc))
+
+    def colours(self, *runs, inline=False):
+        """Give node i the RGBA8 run runs[i] the way a Spindle export records per-instance colours: node extras
+        naming a sidecar file, offset, length and vertex count, or the run inline in base64."""
+        blob = b""
+        for node, run in zip(self.doc["nodes"], runs):
+            ref = {"format": "RGBA8", "space": "linear", "vertices": len(run)//4}
+            if inline:
+                ref["data"] = base64.b64encode(run).decode("ascii")
+            else:
+                ref.update(file=SIDECAR, offset=len(blob), length=len(run))
+                blob += run
+            node["extras"] = {"spindle_instance_colors": ref, "note": "kept"}
+        if blob:
+            (self.folder/SIDECAR).write_bytes(blob)
+        self.write()
 
     @unittest.skipUnless(GODOT, "needs godot on PATH")
     def test_import(self):
@@ -104,6 +135,91 @@ class ImportTest(unittest.TestCase):
         _, report = import_scene(self.path, self.output)
         self.assertEqual(report, "Imported scene meshes=2 surfaces=2 textured=0"
                          " list_triangles=4 bounds=(-1.0, -1.0, 0.0)..(6.0, 10.0, 1.00001)")
+
+    @unittest.skipUnless(GODOT, "needs godot on PATH")
+    def test_import_with_instance_colours(self):
+        self.colours(RED, BLUE)
+        dest, report = import_scene(self.path, self.output)
+        self.assertEqual(report, "Imported scene meshes=2 surfaces=2 textured=2"
+                         " list_triangles=2 bounds=(-1.0, -1.0, 0.0)..(4.0, 1.0, 0.00001)")
+        meta, binary = unpack(dest.read_bytes())
+        self.assertEqual(view_bytes(meta, binary, meta["nodes"][1]["extras"]["spindle_instance_colors"]["bufferView"]),
+                         BLUE)
+
+    def test_instance_colours_embedded(self):
+        # Two placements of one mesh with different colours: each gets its own view, the references are rewritten.
+        self.colours(RED, BLUE)
+        blob = pack(self.path)
+        meta, binary = unpack(blob)
+        self.assertEqual(len(meta["bufferViews"]), 5)                 # two buffers, one image, two colour runs
+        for node, run in zip(meta["nodes"], (RED, BLUE)):
+            ref = node["extras"]["spindle_instance_colors"]
+            self.assertEqual(ref, {"format": "RGBA8", "space": "linear", "vertices": 3,
+                                   "bufferView": ref["bufferView"]})
+            self.assertEqual(view_bytes(meta, binary, ref["bufferView"]), run)
+            self.assertEqual(node["extras"]["note"], "kept")
+        self.assertNotIn(SIDECAR.encode(), blob)
+        # The inline form packs to the same GLB.
+        (self.folder/SIDECAR).unlink()
+        self.colours(RED, BLUE, inline=True)
+        self.assertEqual(pack(self.path), blob)
+        # Equal runs share one view.
+        self.colours(RED, RED)
+        meta, _ = unpack(pack(self.path))
+        refs = [node["extras"]["spindle_instance_colors"]["bufferView"] for node in meta["nodes"]]
+        self.assertEqual(len(meta["bufferViews"]), 4)
+        self.assertEqual(refs[0], refs[1])
+
+    def test_instance_colour_byte_changes_output(self):
+        self.colours(RED, BLUE)
+        before = pack(self.path)
+        sidecar = self.folder/SIDECAR
+        data = bytearray(sidecar.read_bytes())
+        data[13] ^= 1                                                  # one byte of the second placement's run
+        sidecar.write_bytes(bytes(data))
+        after = pack(self.path)
+        self.assertNotEqual(after, before)
+        meta, binary = unpack(after)
+        self.assertEqual(view_bytes(meta, binary, meta["nodes"][1]["extras"]["spindle_instance_colors"]["bufferView"]),
+                         bytes(data[12:]))
+
+    def test_instance_colour_refusals(self):
+        self.colours(RED, BLUE)
+        sidecar = self.folder/SIDECAR
+        sidecar.unlink()
+        with self.assertRaisesRegex(ValueError, "instance colours: missing sidecar"):
+            pack(self.path)
+        sidecar.write_bytes((RED + BLUE)[:-1])
+        with self.assertRaisesRegex(ValueError, "instance colours: sidecar shorter"):
+            pack(self.path)
+        sidecar.write_bytes(RED + BLUE)
+        ref = self.doc["nodes"][1]["extras"]["spindle_instance_colors"]
+        for key, value, message in (
+                ("vertices", 4, "vertex count"), ("vertices", 0, "vertex count"), ("length", 8, "vertex count"),
+                ("offset", 13, "sidecar shorter"), ("offset", -1, "offset"), ("format", "RGB8", "RGBA8"),
+                ("file", "../" + SIDECAR, "relative local"), ("file", "notes.txt", ".bin"),
+                ("data", "AAAA", "either"), ("file", None, "either")):
+            saved = dict(ref)
+            if value is None:
+                del ref[key]
+            else:
+                ref[key] = value
+            self.write()
+            with self.assertRaisesRegex(ValueError, message, msg=(key, value)):
+                pack(self.path)
+            ref.clear()
+            ref.update(saved)
+        self.write()
+        pack(self.path)
+        self.colours(RED, BLUE, inline=True)
+        self.doc["nodes"][0]["extras"]["spindle_instance_colors"]["data"] = "not base64!"
+        self.write()
+        with self.assertRaisesRegex(ValueError, "base64"):
+            pack(self.path)
+        self.doc["nodes"][0]["extras"]["spindle_instance_colors"] = [255, 0, 0, 255]
+        self.write()
+        with self.assertRaisesRegex(ValueError, "instance colours: expected"):
+            pack(self.path)
 
     def test_invalid(self):
         outside = self.root/"external.bin"

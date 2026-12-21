@@ -4,7 +4,9 @@ A store folder holds one folder per generation (manifest.json plus runtime/) and
 current generation and the one before it. One writer at a time.
 
     publish(store, stage, provenance, required, engine, check)  inventory stage/runtime, write its manifest, verify,
-                                         run check(runtime), verify again, move it in and select it; returns the identity
+                                         run check(runtime), verify again, move it in and select it; returns the identity.
+                                         A generation already there is reused if it verifies; a damaged one is moved
+                                         to store/quarantine/ and replaced by the stage
     select(store, identity, required, engine)    verify a generation and make it current (the old one becomes previous)
     selected(store, required, engine, slot)      (runtime folder, manifest) of the current or previous generation
     verify(folder, identity, required, engine)   the manifest's checksum, schema, engine, revision, settings, inputs,
@@ -13,7 +15,8 @@ current generation and the one before it. One writer at a time.
 provenance must hold revision (a 40-digit commit), inputs (name -> SHA-256), settings (non-empty) and lock, the
 dependency lock's digest from dependency_lock(). A port sets LOCK_FILE to its own lock file (nix/flake.lock); a
 generation built under another lock is refused until it is rebuilt. Outputs must be regular, non-empty files; links
-are refused. A crash at any point leaves the previous selection usable.
+are refused. A crash at any point leaves the previous selection usable; a crash while a damaged generation is being
+replaced leaves it unselectable until the next publish of the same outputs.
 
 Origin: kz2-godot tools/generation.py (a9a053e), under MIT. The lock file became the LOCK_FILE setting.
 """
@@ -123,10 +126,28 @@ def publish(store, stage, provenance, required, engine, check):
     check(runtime)
     verify(stage, identity, required, engine)
     target = store / identity
+    if target.exists() or target.is_symlink():
+        try:
+            verify(target, identity, required, engine)        # a healthy generation is reused untouched
+        except (OSError, ValueError):
+            quarantine(store, target)                         # damaged: the verified stage replaces it
     if not target.exists():
-        stage.rename(target)
+        os.rename(stage, target)
     select(store, identity, required, engine)
     return identity
+
+
+def quarantine(store, target):
+    """Move a damaged generation to store/quarantine/<identity>.<n>, kept for inspection and never selected.
+
+    A crash after this move and before the stage moves in leaves the identity without a folder: selecting it fails
+    until the next publish of the same outputs moves a verified stage in."""
+    folder = store / "quarantine"
+    folder.mkdir(exist_ok=True)
+    n = 1
+    while (folder / f"{target.name}.{n}").exists():
+        n += 1
+    os.rename(target, folder / f"{target.name}.{n}")
 
 
 def selected(store, required, engine, slot="current"):

@@ -169,6 +169,59 @@ class ImportStatus(unittest.TestCase):
         rc, out = self.run_status(FULL, "--fatal", self.put("clean.txt", "booking x, Godot status 0\n"))
         self.assertIn("FIRST FATAL none", out)
 
+    def marked(self, text, *extra):
+        rc, out = self.run_status(FULL, "--fatal", self.put("fatal.txt", text), *extra)
+        return rc, out, [line.split()[2] for line in out.splitlines() if line.endswith("<- in the first fatal")]
+
+    RUNTIME = ("[port] FATAL import-unresolved on guest thread 'main': unresolved import: NID 0x{nid} has no "
+               "implementation (12 registered). Guest registers: lr=0x{lr} ctr=0x00000000 r1=0xD0001F00.\n")
+
+    def test_fatal_address_is_not_an_nid(self):
+        # The registers on the line hold 0x22222222, another import's NID: only the named NID is marked.
+        rc, out, ids = self.marked(self.RUNTIME.format(nid="33333333", lr="22222222"))
+        self.assertEqual(ids, ["0x33333333"], out)
+        self.assertNotIn("FIRST FATAL unparsed", out)
+
+    def test_fatal_order_wins_over_table_order(self):
+        # The table lists 0x11111111 first; the first fatal line names 0x33333333 and carries 0x11111111 as an
+        # address, and a later fatal line names 0x11111111.
+        text = (self.RUNTIME.format(nid="33333333", lr="11111111")
+                + self.RUNTIME.format(nid="11111111", lr="00010000"))
+        rc, out, ids = self.marked(text)
+        self.assertEqual(ids, ["0x33333333"], out)
+
+    def test_unimplemented_syscall_is_marked(self):
+        used = self.put("syscalls.json", {"schema": "loom.syscalls-used/1", "syscalls": [141, 402]})
+        text = ("[port] FATAL syscall-unimplemented on guest thread 'main': unimplemented lv2 syscall 402 (9 "
+                "registered); nothing answers CELL_OK by default Guest registers: lr=0x00000141 r3=0x0000018D.\n")
+        rc, out, ids = self.marked(text, "--syscalls", used)
+        self.assertEqual(ids, ["402"], out)
+        rc, out, ids = self.marked("FATAL syscall-unimplemented: 141\n", "--syscalls", used)    # the older form
+        self.assertEqual(ids, ["141"], out)
+
+    def test_ambiguous_fatal_is_refused(self):
+        text = "[port] FATAL import-unresolved: NID 0x11111111 then NID 0x33333333\n"
+        rc, out, ids = self.marked(text)
+        self.assertEqual(ids, [], out)
+        self.assertIn("FIRST FATAL unparsed: 2 different values where the line names an NID", out)
+        # A load-time report listing every missing NID has no single typed field either.
+        load = "[port] FATAL import-unresolved while loading the ELF: cellFs (2 of 9 missing): 0x33333333 0x44444444\n"
+        rc, out, ids = self.marked(load)
+        self.assertEqual(ids, [], out)
+        self.assertIn("FIRST FATAL unparsed: no typed field with an NID after import-unresolved", out)
+        out_json = os.path.join(self.d, "status.json")
+        self.marked(text, "--json", out_json)
+        with open(out_json) as f:
+            fatal = json.load(f)["fatal"]
+        self.assertEqual((fatal["nids"], fatal["kind"]), ([], "import-unresolved"))
+        self.assertTrue(fatal["unparsed"].startswith("2 different values"))
+
+    def test_older_fatal_forms_still_parse(self):
+        for text in ("FATAL import-unresolved: cellFs 0x33333333 called with no row\n",
+                     "import-unresolved cellFoo 0x33333333\n", "import-unresolved: 0x33333333\n"):
+            rc, out, ids = self.marked(text)
+            self.assertEqual(ids, ["0x33333333"], (text, out))
+
     def test_bad_inputs_exit_2(self):
         self.assertEqual(self.run_status({"schema": "other"})[0], 2)
         self.assertEqual(self.run_status(registry([("1234", "a", "native")]))[0], 2)

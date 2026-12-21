@@ -28,12 +28,17 @@ echo "== import"
 godot --headless --path "$project" --import >"$out/import.log" 2>&1 || { cat "$out/import.log"; fail "import"; }
 [ -z "$(find "$kit" -name '*.uid')" ] || fail "the addon holds .uid files; ports generate their own"
 
+# lift_coverage.py's reports for three audit logs, so check_status compares the dock with the tool's own verdicts.
+python3 "$repo/lift/ppu/test_lift_coverage.py" --status-cases "$out/lift-cases" >/dev/null || fail "lift status cases"
+export PORT_KIT_LIFT_CASES=$out/lift-cases
+
 echo "== framing and viewer checks (headless)"
 for check in check_framing check_viewer check_menu check_pad check_plugin check_status; do
   godot --headless --path "$project" --script "res://addons/port_kit/test/$check.gd" 2>&1 | tee "$out/$check.log" \
     | grep -E "failures|FAIL|ERROR" || true
   grep -q "failures = 0" "$out/$check.log" || fail "$check"
 done
+grep -q "lift cases: 3 agree" "$out/check_status.log" || fail "check_status did not compare the lift cases"
 
 echo "== the status dock in the editor (headless)"
 before=$(cat "$project/project.godot")

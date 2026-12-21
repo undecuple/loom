@@ -75,6 +75,9 @@ python3 capture/bench_report.py /abs/bench.json --target-ms 16.7 \
 ```
 
 - **The target:** the default is the ports' bar: p99 at or under 16.7 ms at 1080p with Forward+ (the recomps' desktop renderer; Compatibility is not used for them). Pass `--expect-*` so a run at another size or renderer can't pass by accident.
+- **Focus:** `--require-focus` fails a run with any sampled frame unfocused. It also refuses (exit 2) a report whose
+  `unfocused_frames` is missing, null, not an integer or more than the sampled frames (samples times views), so a
+  report can't claim focus it didn't measure. Without the flag, older reports without the count still give timings.
 - **What bench.gd does:**
   - turns vsync off and uncaps the frame rate;
   - refuses `--fixed-fps` and headless runs;
@@ -86,7 +89,7 @@ python3 capture/bench_report.py /abs/bench.json --target-ms 16.7 \
 ## Tests
 
 ```sh
-python3 -m unittest discover -s capture              # 11 synthetic tests, no display needed
+python3 -m unittest discover -s capture              # 13 synthetic tests, no display needed
 nix develop ./nix -c capture/test/run_test.sh        # end to end on Xvfb, llvmpipe and lavapipe, about 11 s
 ```
 

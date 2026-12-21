@@ -66,7 +66,7 @@
 
       tests = pkgs.runCommand "loom-tests" { nativeBuildInputs = [ pkgs.python3 pkgs.git clang llvm.llvm ]; } ''
         cp -r ${root}/fidelity ${root}/pack ${root}/capture ${root}/ci ${root}/localbuild ${root}/lift ${root}/docs ${root}/samples \
-          ${root}/nix ${root}/addons ${root}/VERSION .
+          ${root}/nix ${root}/addons ${root}/VERSION ${root}/CHANGELOG.md .
         chmod -R u+w .
         python3 -W error::ResourceWarning -m unittest discover -s fidelity
         python3 -W error::ResourceWarning -m unittest discover -s pack/inputs
@@ -93,6 +93,7 @@
         python3 -W error -m unittest discover -s localbuild/toolchain/test
         python3 -W error -m unittest discover -s localbuild/use/test
         python3 -W error -m unittest discover -s ci/check
+        python3 -W error::ResourceWarning -m unittest discover -s ci/export
         # The repository passes its own key scrub gate, with the internal-wording rule of a public tree.
         python3 -I ci/guards/scrub.py --root ${root} --walk --public --allow ${root}/ci/guards/scrub.allow
         # CREDITS.md agrees with every file's copyright header.

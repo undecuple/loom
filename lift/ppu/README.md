@@ -93,9 +93,33 @@ only (schema `loom.lift-baseline/1`):
      "min": {"lifted functions": 60000}}
 
 A lifter change or a new function list that leaves more targets without code, or lifts fewer functions, fails with
-`LIFT-COVERAGE FAIL`. A count better than its bound is reported so the bound can be tightened. `--lists DIR` writes
-the addresses of each class; they come from game code, so DIR must be an ignored local folder. The tests lift
-`synth_ppc.py` twice and compare the two outputs with [`lift/diff`](../diff) (`--expect-same`).
+`LIFT-COVERAGE FAIL`. A count better than its bound is reported so the bound can be tightened. `--audit-log
+lift_audit.log` also compares the decoded-word, GAP and MID-FUNC totals with the lifter's audit; a total that
+differs or that the log lacks (an empty or cut-off log) fails. Every failure, of a bound or of the audit, is
+collected before anything is written: the exit status, the last line (`LIFT-COVERAGE OK` or `LIFT-COVERAGE FAIL
+<first failure> (and N more)`) and the JSON's `gate.failures`, which port_kit's status dock shows, always agree.
+`--lists DIR` writes the addresses of each class, and `edges.txt` with every classified branch edge and its owners;
+they come from game code, so DIR must be an ignored local folder.
+
+**Label ownership** (classifier `label-ownership/1`, named in the JSON). A label is credited only to the function
+body that emitted it, and a source or target inside overlapping extents (a function the lifter extended past its
+listed end into the next one) has every covering function as a possible owner, not just the nearest start. Each
+direct branch into a MID-FUNC target or a GAP target with a label is classified on its own: `intra:label`
+when every possible source body emitted the target's label, `intra:extent` when one function covers both ends but
+emitted no label (counted as `mid intra unverified`), `cross:lifted` at a table entry, `cross:missing`, `gap-source`,
+`ambiguous:owner` when the owners can't decide it, and `call:unverified` for a `bl`/`bla` that reaches only a local
+label (a call needs a callable entry). The target's bucket takes its worst edge: missing, unresolved, uncovered
+source, covered entry, intra. `unresolved` counts the ambiguous and unverified edges into MID-FUNC targets; `labels
+shared` the labels more than one body emitted. A GAP target with an emitted label stays `gap lifted:label` whatever
+its edges, since lifted code is there; by its worst edge it is also counted in `gap label cross:missing`, `gap label
+unresolved` or `gap label intra unverified` (every edge local, at least one by extent only). These three were
+uncounted before this classifier (hidden inside `lifted:label`), so look at them on a real lift before bounding them;
+a baseline bounds them only by name, and no other bound implies them. Jump tables add no direct edges: the lifter's `switch` case arms (`case 0x...u: goto
+loc_...`) are the only case evidence, `jump-table cases unlabelled` counts arms whose label their body lacks, and
+`indirect jumps unknown` counts `bctr` words in lifted functions with no case evidence. A baseline that bounds `mid
+cross:missing` also bounds `unresolved` and `jump-table cases unlabelled` at 0 unless it names them, so a failure
+can't pass by moving into a new bucket. The GAP and MID-FUNC totals and the audit cross-check are unchanged.
+The tests lift `synth_ppc.py` twice and compare the two outputs with [`lift/diff`](../diff) (`--expect-same`).
 
 How the move was checked (2026-12-20): `pin_series.py --compare` against kz3-godot's carried tree gave all eight files
 `same`. Then this lifter and kz3-godot's each lifted `synth_ppc.py` (8 functions) and kz3-godot's own L1 synthetic

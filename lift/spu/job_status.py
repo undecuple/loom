@@ -13,9 +13,14 @@ Inputs:
               ELF is a job, since a SPURS task can have a native body. The title tag from titles.json makes the full
               key, tag << 24 | id, printed tt:llllll.
   --manifest  the registry as the port registered it, "loom.job-manifest/1", written by pk_jobs_write_manifest (or
-              `devjobs manifest FILE`) after pk_jobs_freeze.
+              `devjobs manifest FILE`) after pk_jobs_freeze. Its `abi` must be this Loom's job ABI
+              (PK_JOB_ABI_VERSION in addons/port_kit/native/spurs/pk_job.h) and `frozen` must be true; otherwise the
+              run fails and no native job counts as gated.
   --results   a folder of gate results, "loom.gate-result/1", written by `devjobs gate ... --result-dir DIR`
-              (searched recursively; the newest result per unit and control counts).
+              (searched recursively). A gate is one run: a plain result and both controls with the same `build`
+              (the SHA-256 of the executable holding the compiled body) and `records_digest` (the record set's
+              identity). Per key, the newest result (by `utc`) names the run, and only results with its identities
+              count; results from another build or record set are stale and never fill in a missing control.
   --allow     the title's tracked allow file, "loom.jobs-allow/1": the placeholders the title still allows, each with
               its key, kind (stopgap, null_zero or null), reason and the milestone it must be gone by (`until`, M<n>).
 
@@ -28,8 +33,13 @@ The run fails (exit 1, "JOBS FAIL") when:
     ("unexpected stopgap");
   - an allow entry no longer matches: its key is not in the layout, or the job is not registered as that kind;
   - with --milestone M<n>: an allow entry's `until` is M<n> or earlier (after M3, KZ3's allow file must be empty);
+  - the manifest's ABI is not this Loom's, or it was written before the registry was frozen;
   - with --results: a native body has no passing gate. A gate passes when its plain run and both must-fail controls
-    (flip and noop) passed. Without --results, gates are not checked;
+    (flip and noop) of one run passed. Without --results, gates are not checked.
+    Gate states: pass; fail (a result of the run failed); partial (a control was never run); stale (a control, or the
+    plain run, exists only for another build or record set); unbound (the newest result carries no identities: a
+    result from an older devjobs, or one that could not read its executable); ambiguous (the newest results, at the
+    same second, come from more than one run); none. The problem line gives the reason;
   - with --require-all: a layout key has no registered body at all (a "missing native job").
 Bad input files exit 2. Only key numbers, job names and counts are read or written, never game data; keep --json
 output in the port's ignored local/ folder all the same.
@@ -41,6 +51,8 @@ import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+PK_JOB_H = os.path.join(HERE, "..", "..", "addons", "port_kit", "native", "spurs", "pk_job.h")
+CONTROLS = ("plain", "flip", "noop")
 PLACEHOLDERS = ("stopgap", "null_zero", "null")
 KINDS = ("native",) + PLACEHOLDERS
 
@@ -121,6 +133,31 @@ def kind_of(flags):
     return "conflicting", "has conflicting flags " + ", ".join(marks)
 
 
+def job_abi(header=PK_JOB_H):
+    """PK_JOB_ABI_VERSION from pk_job.h: the ABI a manifest must have been written with."""
+    try:
+        with open(header, encoding="utf-8") as f:
+            m = re.search(r"^#define PK_JOB_ABI_VERSION (\d+)u?\b", f.read(), re.M)
+    except OSError as e:
+        raise InputError(f"{header}: {e}") from None
+    if not m:
+        raise InputError(f"{header}: no PK_JOB_ABI_VERSION")
+    return int(m.group(1))
+
+
+def manifest_problems(path):
+    """Problems with the manifest as a whole: a registry from another job ABI, or one written before the freeze."""
+    data = load_json(path, "loom.job-manifest/1")
+    problems = []
+    abi = job_abi()
+    if data.get("abi") != abi or isinstance(data.get("abi"), bool):
+        problems.append(f"manifest: job ABI {data.get('abi')!r}, but this Loom's job ABI is {abi} (write it again "
+                        "with this Loom's pk_jobs_write_manifest)")
+    if data.get("frozen") is not True:
+        problems.append("manifest: written before pk_jobs_freeze (frozen is not true), so it may not list every body")
+    return problems
+
+
 def load_manifest(path):
     data = load_json(path, "loom.job-manifest/1")
     out = {}
@@ -133,7 +170,7 @@ def load_manifest(path):
 
 
 def load_results(folder):
-    """{key: {"plain"|"flip"|"noop": result}}, the newest result per unit and control."""
+    """{key: [result, ...]}: every whole-job result in the folder, with its control ("plain" when none)."""
     found = {}
     if not os.path.isdir(folder):
         raise InputError(f"{folder}: no such folder")
@@ -147,22 +184,60 @@ def load_results(folder):
                 continue  # an adapter unit, not a whole job
             key = parse_key(r["key"], path)
             control = r.get("control") or "plain"
-            if control not in ("plain", "flip", "noop"):
+            if control not in CONTROLS:
                 raise InputError(f"{path}: unknown control {control!r}")
-            slot = found.setdefault(key, {})
-            if control not in slot or str(r.get("utc", "")) >= str(slot[control].get("utc", "")):
-                slot[control] = r
+            found.setdefault(key, []).append(dict(r, control=control))
     return found
 
 
-def gate_state(runs):
-    if not runs:
-        return "none"
-    if any(not r.get("pass") for r in runs.values()):
-        return "fail"
-    if all(c in runs for c in ("plain", "flip", "noop")):
-        return "pass"
-    return "partial"
+def identity(r):
+    """(build, records_digest), or None when the result doesn't carry both."""
+    build, records = r.get("build"), r.get("records_digest")
+    if not isinstance(build, str) or not build or not isinstance(records, str) or not records:
+        return None
+    return build, records
+
+
+def gate_state(results):
+    """(state, reason) for one key's results: the newest result names the run; only that run's results count."""
+    if not results:
+        return "none", None
+    newest = max(str(r.get("utc", "")) for r in results)
+    ids = {identity(r) for r in results if str(r.get("utc", "")) == newest}
+    if None in ids:
+        return "unbound", ("the newest result has no build or record-set identity (run the gate and both controls "
+                           "again with this Loom's devjobs)")
+    if len(ids) > 1:
+        return "ambiguous", "the newest results come from more than one run (same second, other identities)"
+    run = ids.pop()
+    mine = {}
+    for r in results:
+        if identity(r) == run and str(r.get("utc", "")) >= str(mine.get(r["control"], {}).get("utc", "")):
+            mine[r["control"]] = r
+    failed = [c for c in CONTROLS if c in mine and not mine[c].get("pass")]
+    if failed:
+        return "fail", ", ".join(failed) + " failed"
+    stale, missing = {}, []
+    for c in CONTROLS:
+        if c in mine:
+            continue
+        others = [identity(r) for r in results if r["control"] == c and identity(r) is not None]
+        if any(o[1] == run[1] for o in others):
+            stale.setdefault("another build of the body", []).append(c)
+        elif any(o[0] == run[0] for o in others):
+            stale.setdefault("another record set", []).append(c)
+        elif others or any(r["control"] == c for r in results):
+            stale.setdefault("another build and record set", []).append(c)
+        else:
+            missing.append(c)
+    reasons = [", ".join(cs) + " from " + why for why, cs in stale.items()]
+    if missing:
+        reasons.append(", ".join(missing) + " not run")
+    if stale:
+        return "stale", "; ".join(reasons)
+    if missing:
+        return "partial", "; ".join(reasons)
+    return "pass", None
 
 
 def load_allow(path, title):
@@ -187,11 +262,12 @@ def load_allow(path, title):
 def build(args):
     title, layout, not_jobs = load_layout(args.layout, args.titles)
     manifest = load_manifest(args.manifest)
+    manifest_bad = manifest_problems(args.manifest)
     results = load_results(args.results) if args.results else None
     allow = load_allow(args.allow, title) if args.allow else {}
     milestone = milestone_number(args.milestone, "--milestone") if args.milestone else None
 
-    problems, rows = [], []
+    problems, rows = list(manifest_bad), []
     for key in sorted(set(layout) | set(manifest)):
         if key in not_jobs and key not in manifest:
             continue
@@ -204,15 +280,16 @@ def build(args):
                 problems.append(f"{key_str(key)} {name}: {bad}")
         if key not in layout:
             problems.append(f"{key_str(key)} {name}: registered, but not in the layout")
-        gate = gate_state(results.get(key, {})) if results is not None else "-"
+        gate, why = gate_state(results.get(key, [])) if results is not None else ("-", None)
         if results is not None and kind == "native" and gate != "pass":
-            problems.append(f"{key_str(key)} {name}: native body without a passing gate (gate {gate})")
+            problems.append(f"{key_str(key)} {name}: native body without a passing gate (gate {gate}"
+                            + (f": {why})" if why else ")"))
         entry = allow.get(key)
         if kind in PLACEHOLDERS and (not entry or entry["kind"] != kind):
             problems.append(f"{key_str(key)} {name}: unexpected {kind} (no allow entry of that kind)")
         if args.require_all and kind == "missing":
             problems.append(f"{key_str(key)} {name}: missing native job (nothing registered)")
-        rows.append({"key": key_str(key), "name": name, "kind": kind, "gate": gate,
+        rows.append({"key": key_str(key), "name": name, "kind": kind, "gate": gate, "gate_reason": why,
                      "allowed_until": entry["until"] if entry and entry["kind"] == kind else None})
     for key, entry in sorted(allow.items()):
         where = f"{key_str(key)} allow entry ({entry['kind']}, until {entry['until']})"
@@ -229,7 +306,7 @@ def build(args):
     for k in KINDS + ("missing", "unmarked", "conflicting"):
         counts[k] = sum(1 for r in rows if r["kind"] == k)
     if results is not None:
-        counts["native_gated"] = sum(1 for r in rows if r["kind"] == "native" and r["gate"] == "pass")
+        counts["native_gated"] = 0 if manifest_bad else sum(1 for r in rows if r["kind"] == "native" and r["gate"] == "pass")
     counts["problems"] = len(problems)
     return {"schema": "loom.job-status/1", "title": title, "milestone": args.milestone, "counts": counts,
             "rows": rows, "problems": problems}

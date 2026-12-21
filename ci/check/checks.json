@@ -33,6 +33,7 @@
     "python3 -W error -m unittest discover -s localbuild/toolchain/test",
     "python3 -W error -m unittest discover -s localbuild/use/test",
     "python3 -W error -m unittest discover -s ci/check",
+    "python3 -W error::ResourceWarning -m unittest discover -s ci/export",
     "python3 -I ci/guards/scrub.py --root \"$LOOM_SOURCE\" --walk --public --allow \"$LOOM_SOURCE\"/ci/guards/scrub.allow",
     "python3 -I ci/guards/credits.py --root \"$LOOM_SOURCE\"",
     "python3 -I ci/guards/paths.py --root \"$LOOM_SOURCE\" --walk --allow \"$LOOM_SOURCE\"/ci/guards/paths.allow",

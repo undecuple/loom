@@ -8,6 +8,10 @@
  *     - the capture wrapper records a source's reads and writes, and the gate passes its record;
  *   built without it (a player build):
  *     - an io with a source set is refused at pk_sg_begin with a named fatal; one without runs.
+ * Build with -DPK_SG_TEST_PROFILED too to run the same checks with the registry frozen and the job profiler on, so
+ * jobs go through the profiler's counting io: the test build must still serve every captured read and write (the
+ * counting io forwards dec_read and dec_write with the caller's own user pointer), and the player build must still
+ * refuse a source that arrives through the registry.
  * Build with -DPK_STOPGAP_PLANT too for a planted wrong expectation (the runner requires that build to FAIL). */
 #include "../../devjobs/pk_capture.h"
 #include "../../devjobs/pk_gate.h"
@@ -76,9 +80,34 @@ static std::vector<uint32_t> written(const pkdev::MemIo& m)
 }
 static bool has(const std::string& s, const char* needle) { return s.find(needle) != std::string::npos; }
 
-#ifdef PK_SG_TEST_DECREMENTER
 static int job_body(const pk_job_args* a, const pk_job_io* io) { return pk_sg_run(&k_desc, a, io, sg_body, nullptr); }
 static const pk_job_desc k_job{PK_JOB_ABI_VERSION, KEY, "Test.Dec", nullptr, job_body, 0, 0, 0, 0};
+/* Registers the job; in a profiled build also freezes the registry and starts the profiler, which is when the
+ * registry runs jobs through the counting io. */
+static void register_job()
+{
+    pk_jobs_register(&k_job);
+#ifdef PK_SG_TEST_PROFILED
+    pk_jobs_freeze();
+    pk_jobprof_start(8);
+#endif
+}
+/* In a profiled build: the profiler saw `calls` runs of the job (so the checks above really went through it). */
+static void check_profiled(uint32_t calls)
+{
+#ifdef PK_SG_TEST_PROFILED
+    pk_jobprof_frame_end();
+    pk_jobprof_row row{};
+    const int got = pk_jobprof_row_get(0, KEY, &row, nullptr);
+    if (got != 0 || row.calls != calls)
+        std::printf("profiler: row %d, %llu calls, expected %u\n", got, (unsigned long long)row.calls, calls);
+    CHECK("profiled.jobs_counted", got == 0 && row.calls == calls);
+#else
+    (void)calls;
+#endif
+}
+
+#ifdef PK_SG_TEST_DECREMENTER
 static std::string difference(std::vector<uint32_t> reads, std::vector<std::pair<uint32_t, uint32_t>> writes,
                               int* status = nullptr)
 {
@@ -168,7 +197,7 @@ static void test_build()
         return;
     }
     const std::string dir = tmpl;
-    pk_jobs_register(&k_job);
+    register_job();
     CHECK("gate.served_record_passes", gate(record(0, &k_reads, true), dir, "served") == 0);
     const std::vector<uint32_t> four(k_reads.begin(), k_reads.begin() + 4);
     CHECK("gate.short_record_fails", gate(record(0, &four, true), dir, "short") == 1);
@@ -185,6 +214,7 @@ static void test_build()
         CHECK("capture.records_dec", s == PK_JOB_OK && d && d->data == le(k_reads) && w && w->data == le({3, RELOAD}));
         CHECK("capture.record_gates", gate(cap, dir, "captured") == 0);
     }
+    check_profiled(5); /* three gates, the capture, the captured record's gate */
     rmdir(dir.c_str());
 }
 #else
@@ -198,6 +228,17 @@ static void player_build()
     pkdev::MemIo plain;
     pk_sg_result r2{};
     CHECK("player.host_clock_runs", run(plain, &r2) == PK_JOB_OK && written(plain).size() == 5);
+    /* the same refusal when the job is dispatched by the registry (through the counting io when profiled) */
+    register_job();
+    pkdev::MemIo via;
+    via.set_decrementer(k_reads, k_writes);
+    pk_job_args a{};
+    a.key = KEY;
+    const int sv = pk_jobs_run(KEY, &a, via.io());
+    bool named = false;
+    for (const std::string& line : via.log()) named = named || has(line, "this build is not a test build");
+    CHECK("player.registry_source_refused_named", sv == PK_JOB_EUNSUPPORTED && named && written(via).empty());
+    check_profiled(1);
 }
 #endif
 

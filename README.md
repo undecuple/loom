@@ -19,6 +19,8 @@ from the game is ever distributed: not code, not data, not keys.
 
 Its sibling [Spindle](https://github.com/undecuple/spindle) reads game data into Blender and exports glTF for Godot.
 Spindle spins the thread; Loom weaves the game.
+For online play, ports use [open-net](https://github.com/undecuple/open-net)'s Godot add-on (rooms, matchmaking, NAT
+traversal and an optional relay); the game's own netcode stays unchanged. See [docs/online.md](docs/online.md).
 
 ## What it does
 

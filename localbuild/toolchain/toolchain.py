@@ -13,8 +13,11 @@ Platforms: linux-x86_64, linux-arm64, windows-x86_64, macos-arm64 (pins.json). R
 folder (Linux $XDG_CACHE_HOME/loom/toolchain, macOS ~/Library/Caches/loom/toolchain, Windows
 %LOCALAPPDATA%\\loom\\toolchain).
 
-- probe: each tool's version against the pins (the toolchain's own copy first, then PATH), the machine (CPUs, RAM,
-  disk, compile jobs), and with --compile a C++ test compile with the found clang. Exit 1 when something is missing.
+- probe: each tool's version against the pins (the toolchain's own copy first, then PATH), godot-cpp in ROOT (its
+  source layout, and its revision from a git checkout's HEAD or the fetch's install stamp: a tree with neither is
+  reported unverified), the machine (CPUs, RAM, disk, compile jobs), and with --compile a C++ test compile with the
+  found clang (the compiler only; godot-cpp is compiled by the port's build). Exit 1 when something is missing,
+  unverified or at another revision.
 - Optional components (Blender, for ports that run Spindle headless) are left out unless --with names them, or
   --only does.
 - fetch: installs every component that isn't installed yet (--missing: only those whose tool probe doesn't find at
@@ -146,6 +149,52 @@ def probe_spec(pins, entry, with_=()):
 
 def godot_cpp_dir(root, entry=None):
     return (_paths(entry) if entry else os.path).join(root, "godot-cpp")
+
+
+# What a godot-cpp source tree holds at the pin (and has for many releases): the build files, the binding generator,
+# the headers and sources, and the API description the bindings are generated from.
+CPP_FILES = ("CMakeLists.txt", "binding_generator.py")
+CPP_FOLDERS = ("include/godot_cpp", "src", "gdextension")
+
+
+def godot_cpp_status(folder, commit, component=None, root=None):
+    """(state, detail) of the godot-cpp tree in folder: "missing" (absent, or not a godot-cpp source tree), "wrong"
+    (a recorded revision other than commit), "unverified" (no revision record) or "verified". The revision comes
+    from a git checkout's HEAD or from the stamp localbuild/toolchain's fetch writes, as gdext's CMake reads them."""
+    if not os.path.isfile(os.path.join(folder, "CMakeLists.txt")):
+        return "missing", "no CMakeLists.txt; fetch it with: toolchain.py fetch --only godot-cpp"
+    absent = [rel for rel in CPP_FILES if not os.path.isfile(os.path.join(folder, *rel.split("/")))]
+    absent += [rel + "/" for rel in CPP_FOLDERS if not os.path.isdir(os.path.join(folder, *rel.split("/")))]
+    gdext = os.path.join(folder, "gdextension")
+    if os.path.isdir(gdext) and not any(n.startswith("extension_api") and n.endswith(".json") for n in os.listdir(gdext)):
+        absent.append("gdextension/extension_api*.json")
+    if absent:
+        return "missing", "not a godot-cpp source tree (no " + ", ".join(absent) + ")"
+    if os.path.exists(os.path.join(folder, ".git")):
+        try:
+            res = subprocess.run(["git", "-C", folder, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return "unverified", f"revision unverified: a git checkout, but git didn't run ({e})"
+        head = res.stdout.strip()
+        if res.returncode != 0 or not head:
+            return "unverified", "revision unverified: a git checkout without a readable HEAD"
+        if head != commit:
+            return "wrong", f"revision {head}, not the pin {commit} (git checkout)"
+        return "verified", "revision verified (git checkout)"
+    try:
+        with open(os.path.join(folder, fetch.STAMP), encoding="utf-8") as f:
+            stamp = json.load(f)
+    except FileNotFoundError:
+        return "unverified", ("revision unverified: neither a git checkout nor an install stamp; fetch it with: "
+                              "toolchain.py fetch --only godot-cpp")
+    except (OSError, ValueError):
+        return "unverified", "revision unverified: the install stamp is unreadable"
+    version = stamp.get("version") if isinstance(stamp, dict) else None
+    if version != commit:
+        return "wrong", f"revision {version}, not the pin {commit} (install stamp)"
+    if component is not None and root is not None and not fetch.installed(component, root):
+        return "wrong", "the install stamp's archive hash is not the pinned one"
+    return "verified", "revision verified (install stamp)"
 
 
 MESA_DRI = ("/usr/lib/x86_64-linux-gnu/dri", "/usr/lib/aarch64-linux-gnu/dri", "/usr/lib64/dri", "/usr/lib/dri")
@@ -371,12 +420,15 @@ def main(argv=None):
             print(f"toolchain probe ({plat}, root {root}):")
             print(toolprobe.text(report))
             ok = report["ok"]
-            cpp = os.path.isfile(os.path.join(godot_cpp_dir(root), "CMakeLists.txt"))
-            print(f"  {'ok  ' if cpp else 'MISS'} godot-cpp {pins['godot_cpp_commit'][:12]} at {godot_cpp_dir(root)}")
-            ok = ok and cpp
+            component = next((c for c in entry["components"] if c["name"] == "godot-cpp"), None)
+            state, detail = godot_cpp_status(godot_cpp_dir(root), pins["godot_cpp_commit"], component, root)
+            tag = {"verified": "ok  ", "missing": "MISS"}.get(state, "FAIL")
+            print(f"  {tag} godot-cpp {pins['godot_cpp_commit'][:12]} at {godot_cpp_dir(root)}: {detail}")
+            ok = ok and state == "verified"
             if args.compile:
                 good, why = compile_check(entry, root)
-                print(f"  {'ok  ' if good else 'FAIL'} compile: {why}")
+                print(f"  {'ok  ' if good else 'FAIL'} compile: {why} (the compiler only; godot-cpp itself is "
+                      "compiled by the port's build)")
                 ok = ok and good
             return 0 if ok else 1
         with_ = [w for w in args.with_.split(",") if w]

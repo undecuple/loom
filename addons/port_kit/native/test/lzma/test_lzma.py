@@ -1,13 +1,20 @@
 """pk_lzma against Python's lzma (liblzma): bit-exact output for alone streams across properties, dictionary sizes,
 known and unknown sizes and chunkings, the must-fail cases, and a fuzz pass over truncated and garbled streams.
-LZMA_DRIVER names the driver binary (run_test.sh builds it with AddressSanitizer and UBSan)."""
+LZMA_DRIVER names the driver binary (run_test.sh builds it with AddressSanitizer and UBSan). A driver that ends
+without its status line, or with an exit code that disagrees with it (a sanitizer's), fails with its exit code and
+the end of its stderr."""
 import lzma
 import os
 import random
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
+import unittest.mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import lzma_synth  # noqa: E402
 
 DRIVER = os.environ.get("LZMA_DRIVER")
 OK, ERR_PROPS, ERR_LIMIT, ERR_DATA, ERR_DIST, ERR_SIZE, ERR_TRUNC = 1, -1, -2, -3, -4, -5, -6
@@ -34,6 +41,38 @@ def with_size(stream, size):
     return stream[:5] + struct.pack("<Q", size) + stream[13:]
 
 
+class DriverError(AssertionError):
+    pass
+
+
+STDERR_LIMIT = 2000
+
+
+def run_driver(command, timeout=120):
+    """Run the driver; (status, fields, stdout) from its "status=S in=N out=M" line. The exit code must agree: 0 for
+    OK, 1 for an error status (the must-fail cases). Anything else raises DriverError with the exit code and the
+    last STDERR_LIMIT characters of stderr, instead of a parse error that hides them."""
+    p = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+    lines = p.stdout.splitlines()
+    fields = {}
+    if lines and lines[0].startswith("status="):
+        fields = dict(kv.split("=", 1) for kv in lines[0].split() if "=" in kv)
+    try:
+        status = int(fields["status"])
+        int(fields["in"])
+        int(fields["out"])
+    except (KeyError, ValueError):
+        status = None
+    if status is None or p.returncode != (0 if status == OK else 1):
+        err = p.stderr.strip()
+        if len(err) > STDERR_LIMIT:
+            err = "..." + err[-STDERR_LIMIT:]
+        what = "no status line" if status is None else f"status {status}"
+        raise DriverError(f"lzma driver: {what}, exit {p.returncode}; stdout: {p.stdout.strip()[:200]!r}; "
+                          f"stderr: {err or '(empty)'}")
+    return status, fields, p.stdout, p.stderr
+
+
 @unittest.skipUnless(DRIVER, "set LZMA_DRIVER (run_test.sh builds it)")
 class Lzma(unittest.TestCase):
     @classmethod
@@ -51,17 +90,14 @@ class Lzma(unittest.TestCase):
         dst = os.path.join(self.tmp.name, f"s{Lzma.n}.out")
         with open(src, "wb") as f:
             f.write(stream)
-        p = subprocess.run([DRIVER, src, dst, str(in_chunk), str(out_chunk), *map(str, extra)], capture_output=True,
-                           text=True, timeout=120)
-        self.assertNotIn("ERROR: AddressSanitizer", p.stderr)
-        self.assertNotIn("runtime error", p.stderr)
-        self.assertNotIn("no progress", p.stdout)
-        head = p.stdout.split()[0]
-        self.assertTrue(head.startswith("status="), p.stdout + p.stderr)
+        status, fields, stdout, stderr = run_driver([DRIVER, src, dst, str(in_chunk), str(out_chunk),
+                                                     *map(str, extra)])
+        self.assertNotIn("ERROR: AddressSanitizer", stderr)
+        self.assertNotIn("runtime error", stderr)
+        self.assertNotIn("no progress", stdout)
         with open(dst, "rb") as f:
             out = f.read()
-        fields = dict(kv.split("=") for kv in p.stdout.splitlines()[0].split())
-        return int(fields["status"]), out, int(fields["in"]), p.stdout
+        return status, out, int(fields["in"]), stdout
 
     def exact(self, data, stream, *chunkings):
         for ic, oc in chunkings or [(1 << 20, 1 << 20)]:
@@ -105,6 +141,30 @@ class Lzma(unittest.TestCase):
         self.assertEqual((status, out), (OK, data), msg)
         status, out, _, msg = self.decode(stream[13:], 5, 9, "--raw", props, dict_size, 2 ** 64 - 1)
         self.assertEqual((status, out), (OK, data), msg)
+
+    def test_known_size_streams_without_an_end_marker(self):
+        # Streams that stop at their declared size, as game data often stores them. The last symbols can decode
+        # from bytes the range coder already holds, so the input may run out a few output bytes before the size is
+        # reached.
+        rng = random.Random(20261221)
+        streams = []
+        for k in range(60):
+            plain = bytes(rng.choice(b"abcdefghij klmnop") for _ in range(200 + 37 * k))
+            streams.append((plain, lzma_synth.oracle_check(lzma_synth.encode(plain), plain)))
+        failed = []
+        for plain, stream in streams:
+            props, dict_size = stream[0], struct.unpack_from("<I", stream, 1)[0]
+            for args in ((stream[13:], 1 << 20, 1 << 20, "--raw", props, dict_size, len(plain)),
+                         (stream[13:], 1, 7, "--raw", props, dict_size, len(plain)),
+                         (stream, 1 << 20, 1 << 20)):
+                status, out, used, msg = self.decode(*args)
+                if (status, out, used) != (OK, plain, len(args[0])):
+                    failed.append(f"{len(plain)} bytes, chunks {args[1]}/{args[2]}: {msg.strip()}")
+        self.assertFalse(failed, f"{len(failed)} of {3 * len(streams)} decodes fail: " + "; ".join(failed[:3]))
+        for plain, stream in streams:                   # a real cut still fails, one byte short
+            props, dict_size = stream[0], struct.unpack_from("<I", stream, 1)[0]
+            status, _, _, msg = self.decode(stream[13:-1], 1 << 20, 1 << 20, "--raw", props, dict_size, len(plain))
+            self.assertEqual(status, ERR_TRUNC, f"{len(plain)} bytes: {msg}")
 
     def test_decode_all_exact_capacity(self):
         for data in (payloads()["text"][:12345], b"", b"Q"):
@@ -215,6 +275,66 @@ class Lzma(unittest.TestCase):
                 self.assertEqual(len(out), len(data), "a clean end must still give the declared size")
         self.assertLess(silent, 5, f"{silent} garbled streams decoded cleanly")
 
+
+# Fake drivers for the helper's own checks: scripts run by this Python, so no build is needed. argv: IN OUT ...
+FAKE = {
+    "stderr only": "sys.stderr.write('==1==ERROR: LeakSanitizer: fatal error\\n' * 400)\nsys.exit(1)\n",
+    "silent crash": "sys.exit(23)\n",
+    "status then sanitizer": "open(sys.argv[2], 'wb').close()\nprint('status=1 in=5 out=0')\n"
+                             "sys.stderr.write('LeakSanitizer: detected memory leaks\\n')\nsys.exit(23)\n",
+    "garbled status": "print('status=x in=5')\nsys.exit(1)\n",
+    "ok": "open(sys.argv[2], 'wb').write(b'hello')\nprint('status=1 in=18 out=5')\n",
+    "must-fail": "open(sys.argv[2], 'wb').close()\nprint('status=-6 in=9 out=0')\nprint('the stream ends early')\n"
+                 "sys.exit(1)\n",
+}
+
+
+class DriverProtocol(unittest.TestCase):
+    """The decode helper against fake drivers: a driver that never wrote its status line, or whose exit code
+    disagrees with it, fails with its exit code and stderr; the exit-1 must-fail cases still return their status."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def decode_with(self, name):
+        path = os.path.join(self.tmp.name, name.replace(" ", "_"))
+        with open(path, "w") as f:
+            f.write(f"#!{sys.executable} -I\nimport sys\n" + FAKE[name])
+        os.chmod(path, 0o755)
+        case = Lzma("test_known_size")                 # its decode helper, run here even without LZMA_DRIVER
+        case.tmp = self.tmp
+        Lzma.n = getattr(Lzma, "n", 0)
+        with unittest.mock.patch.object(sys.modules[__name__], "DRIVER", path):
+            return case.decode(b"\x5d\0\0\1\0")
+
+    def test_stderr_only_driver_names_exit_and_stderr(self):
+        with self.assertRaises(AssertionError) as caught:
+            self.decode_with("stderr only")
+        text = str(caught.exception)
+        self.assertIn("no status line, exit 1", text)
+        self.assertIn("LeakSanitizer: fatal error", text)
+        self.assertLess(len(text), STDERR_LIMIT + 400, "stderr is bounded")
+
+    def test_silent_crash_and_disagreeing_exit(self):
+        for name, expect in (("silent crash", "no status line, exit 23"),
+                             ("status then sanitizer", "status 1, exit 23"),
+                             ("garbled status", "no status line, exit 1")):
+            with self.subTest(name):
+                with self.assertRaises(AssertionError) as caught:
+                    self.decode_with(name)
+                self.assertIn(expect, str(caught.exception))
+
+    def test_valid_status_lines_pass(self):
+        status, out, used, _ = self.decode_with("ok")
+        self.assertEqual((status, out, used), (OK, b"hello", 18))
+        status, out, _, msg = self.decode_with("must-fail")         # exit 1 with a valid error status
+        self.assertEqual((status, out), (ERR_TRUNC, b""))
+        self.assertIn("the stream ends early", msg)
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,7 +12,11 @@ bad build can be rolled back and a crash never leaves the game without a usable 
 - **`generation.py`:**
   - **`publish(store, stage, provenance, required, engine, check)`** inventories `stage/runtime`, writes the
     manifest and verifies it, runs the port's own `check(runtime)` (for example a Godot smoke load), verifies again,
-    then moves the stage in and selects it.
+    then moves the stage in and selects it. A generation with the same identity that is already there is reused
+    untouched when it verifies. When it doesn't (a damaged output or manifest), it moves to
+    `store/quarantine/<identity>.<n>` and the verified stage takes its place, so rebuilding repairs a damaged
+    generation even when it is the only one. A crash between those two moves leaves the stage in place and the
+    identity without a folder; the next publish of the same outputs completes the repair.
   - **`select`** verifies a generation and makes it current, keeping the old one as previous.
   - **`selected(store, required, engine, slot="current")`** returns the runtime folder and manifest.
   - **`verify`** checks:
@@ -30,7 +34,9 @@ bad build can be rolled back and a crash never leaves the game without a usable 
 - damaged outputs and manifests;
 - a lock change and the lock setting;
 - a failed runtime check;
-- a damaged rollback.
+- a damaged rollback;
+- the repair of a damaged first generation (output or manifest), an interruption during the repair, and the reuse
+  of a healthy generation without touching it.
 
 **Origin:** kz2-godot `tools/generation.py` and the generic helpers of `tools/fixture_store.py` (a9a053e), moved
 under MIT. The lock file became a setting, and the KZ2 campaign and fixture parts stayed behind.

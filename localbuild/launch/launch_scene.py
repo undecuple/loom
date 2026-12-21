@@ -7,7 +7,8 @@ The pattern every local build follows before showing anything made from the play
 1. pack/inputs/check.py checks GAME_FOLDER against the title's manifest (the PARAM.SFO identity first, then names,
    sizes and SHA-256). Any failure stops here with the input report: nothing is loaded.
 2. The scene (a glTF Separate export is packed into a GLB first, by pack/gltf) is loaded headless through the viewer
-   and must report visible geometry with no errors.
+   and must report visible geometry with no errors. Per-instance colours must be complete first: a missing or short
+   sidecar refuses the scene (packing embeds them; a GLB's sidecar references are checked in place).
 3. Only then the viewer opens it in a window. --probe stops after step 2 and prints the one-line report.
 Exit 0 on success (or the viewer's own exit code), 1 when the inputs or the scene are refused.
 Origin: rc-godot launch_scene.py (2234cde), under MIT, with the manifest check in place of
@@ -39,6 +40,7 @@ def launch(manifest, folder, source, probe=False, godot="godot"):
         blob = import_scene.pack(source)
     elif suffix == ".glb":
         blob = source.read_bytes()
+        import_scene.check_glb(blob, source.resolve().parent)
     else:
         raise ValueError("expected a .glb or .gltf scene")
     with tempfile.TemporaryDirectory() as tmp:
@@ -69,7 +71,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         return launch(args.manifest, args.folder, args.source, args.probe, args.godot)
-    except (inputs.ManifestError, ValueError, OSError, subprocess.TimeoutExpired) as error:
+    except (inputs.ManifestError, ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as error:
         print(f"launch: {error}", file=sys.stderr)
         return 1
 

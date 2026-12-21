@@ -26,26 +26,40 @@ A title declares its steps in steps.json (in its own repository); the tools them
 
 - inputs: "input:REL" is one of the player's files or folders (checked first by pack/inputs). When REL's first
   part is a role given with --input ROLE=PATH, the rest is under that PATH ("input:disc" is PATH itself); otherwise
-  REL is under --inputs. "step:ID/REL" is an earlier step's output. Steps run in dependency order; a cycle or unknown
-  reference is refused. An input may itself be a link (the player's choice); links inside an input folder are not.
+  REL is under --inputs. "step:ID/REL" is an earlier step's output: one it declares, or a path inside a declared
+  folder. Steps run in dependency order; a cycle or unknown reference is refused. An input may itself be a link
+  (the player's choice); links inside an input folder are not.
 - tools: programs the build fetched at a pinned version (Spindle, Blender, a lifter), named by the step and given
   with --tool NAME=PATH. {tool:NAME} is the tool's real path, and PORT_TOOL_<NAME> is set for each declared tool.
   The tool's content hash is recorded (a folder skips .git, __pycache__ and *.pyc), so a new pin reruns the step.
 - cmd is an argv list, never a shell line. {in:NAME} is an input's absolute path, {out} the step's output folder,
   {repo} the title repository. The tool runs in --repo with PORT_DERIVE_STEP and PORT_DERIVE_OUT set.
-- outputs: files or folders the tool must leave in {out}. A step writes into a fresh folder that replaces
-  WORK/ID only when the tool succeeded and every output exists, so a failed run never looks done.
+- outputs: files or folders the tool must leave in {out}. A step writes into a fresh staging folder of its own
+  (WORK/.ID.running-*, never reused) that replaces WORK/ID only when the tool succeeded and every output exists, so
+  a failed run never looks done.
+- WORK/ID is replaced only when it is absent, empty, or a step folder this runner wrote for ID (its .port-derived
+  marker and a record naming ID). Anything else there stops run and adopt before any tool runs or file moves. The
+  work folder may not overlap --inputs or an input role, and the repository may not sit inside it.
+- Publishing never loses the last good result: WORK/ID is renamed to WORK/.ID.previous, the staged folder to
+  WORK/ID, and only then is the old one removed. A failed rename puts the old folder back; after a crash between
+  the two, the next plan, run or adopt restores it (or, when the new one was already in place, removes the old).
+  adopt --move links the files into the staged folder and removes the originals only once they are published.
 - Each finished step records WORK/ID/.derive.json: the step's version and argv, the sha256 of each input, tool file
   and named tool, and the sha256 of every output file. Hashes are cached in WORK/.derive-hashes.json by path, size,
   inode, mtime and ctime, so an unchanged 10 GB archive is hashed once, not on every plan; --rehash ignores the cache. `plan` lists what would run and why, without running anything; `run`
   reruns a step only when its record no longer matches (or with --force), and then every step after it that uses it.
+  Before any step starts, every input, tool file and tool is checked; only an input an earlier step in this run makes
+  may be missing then, and it is checked again after that step, before the step that uses it.
 - adopt takes outputs that already exist (for example a lift made earlier by the same tool) as the step's result
   instead of running it: the outputs are copied (or moved with --move) into WORK/ID and recorded against the current
   inputs and tool files, marked "adopted" with where they came from. That is the operator's word that they match;
   plan then reports the step up to date until an input, tool file or version changes.
 - Everything a step writes is derived from the player's game and is never shipped or committed. `guard` fails when a
   tree (an offline bundle, a repository, an exported project) holds a derived file: one whose sha256 matches a
-  recorded output, or a folder marked with .port-derived.
+  recorded output, or a folder marked with .port-derived. --work must hold at least one step record with outputs;
+  --marker-only checks for marked folders alone and says so.
+- guard and leaks take folders or single files. A TREE, --work or --path that does not exist, a folder that cannot
+  be read and a scan that finds no files are refused (exit 2), never passed; the result line counts what was read.
 - `leaks` fails when a file in a tree (the built project and library, a bundle, a crash report) holds one of the
   player's own folder paths: the work folder, the home folder, or any --path (the game folder). Each is looked for
   as given and resolved, with either slash, in UTF-8 and UTF-16. It names the file inside its tree and which folder
@@ -60,6 +74,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 SCHEMA = "port-derive/1"
@@ -93,7 +108,7 @@ def load(path):
         doc = json.load(stream)
     if not isinstance(doc, dict) or doc.get("schema") != SCHEMA or not isinstance(doc.get("steps"), list):
         raise Refused(f"{path}: expected {{\"schema\": \"{SCHEMA}\", \"steps\": [...]}}")
-    steps, seen = [], set()
+    steps, seen, made = [], set(), {}
     for n, step in enumerate(doc["steps"]):
         where = f"steps[{n}]"
         if not isinstance(step, dict) or set(step) - KEYS:
@@ -120,7 +135,10 @@ def load(path):
                 dep, _, sub = rest.partition("/")
                 if dep not in seen or dep == sid:
                     raise Refused(f"{sid}.inputs.{name}: {ref!r} names no earlier step")
-                relative(sub, f"{sid}.inputs.{name}")
+                sub = relative(sub, f"{sid}.inputs.{name}")
+                if not any(sub == o or sub.startswith(o + "/") for o in made[dep]):
+                    raise Refused(f"{sid}.inputs.{name}: {ref!r} names no output of {dep} "
+                                  f"({', '.join(made[dep])})")
             else:
                 raise Refused(f"{sid}.inputs.{name}: expected input:PATH or step:ID/PATH, got {ref!r}")
         tools = step.get("tools", [])
@@ -146,6 +164,7 @@ def load(path):
         timeout = step.get("timeout", 0)
         if type(timeout) is not int or timeout < 0:
             raise Refused(f"{sid}.timeout: expected whole seconds")
+        made[sid] = step["outputs"]
         steps.append(step)
     return steps
 
@@ -276,27 +295,41 @@ def status(step, ctx, changed):
     """(state, reason): state is "ok", "run" or "blocked"."""
     work = ctx.work
     record, paths = wanted_record(step, ctx)
-    missing = [n for n, h in record["inputs"].items() if h is None]
+    pending, missing = {}, []    # pending: made by an earlier step that runs first, rechecked before this one runs
+    for name, digest in record["inputs"].items():
+        if digest is None:
+            kind, _, rest = step["inputs"][name].partition(":")
+            dep = rest.partition("/")[0]
+            if kind == "step" and dep in changed:
+                pending[name] = dep
+            else:
+                missing.append(name)
+    problems = []                # every independent file and tool is checked before any step starts
     if missing:
-        deps = {step["inputs"][n].partition(":")[2].partition("/")[0] for n in missing
-                if step["inputs"][n].startswith("step:")}
-        if deps and deps <= changed:
-            return "run", f"after {', '.join(sorted(deps))}"
-        return "blocked", f"missing input {', '.join(missing)}"
+        problems.append(f"missing input {', '.join(missing)}")
     missing_files = [t for t, h in record["tool_files"].items() if h is None]
     if missing_files:
-        return "blocked", f"missing tool file {', '.join(missing_files)}"
+        problems.append(f"missing tool file {', '.join(missing_files)}")
     missing_tools = [t for t, h in record["tools"].items() if h is None]
     if missing_tools:
-        return "blocked", "missing tool " + ", ".join(f"{t} (give --tool {t}=PATH)" for t in missing_tools)
+        problems.append("missing tool " + ", ".join(f"{t} (give --tool {t}=PATH)" for t in missing_tools))
+    if problems:
+        return "blocked", "; ".join(problems)
+    if pending:
+        return "run", f"after {', '.join(sorted(set(pending.values())))}"
     uses = {r.partition(":")[2].partition("/")[0] for r in step["inputs"].values() if r.startswith("step:")}
     if uses & changed:
         return "run", f"uses {', '.join(sorted(uses & changed))}, which runs first"
     path = os.path.join(work, step["id"], RECORD)
     if not os.path.isfile(path):
         return "run", "never run"
-    with open(path) as stream:
-        done = json.load(stream)
+    try:
+        with open(path) as stream:
+            done = json.load(stream)
+    except (OSError, ValueError):
+        done = None
+    if not isinstance(done, dict):
+        return "run", "record unreadable"
     for key, label in (("version", "tool version"), ("cmd", "command")):
         if done.get(key) != record[key]:
             return "run", f"{label} changed"
@@ -375,13 +408,116 @@ def keep_times(temp, final, outputs, hasher):
     return kept
 
 
+def owned(folder, sid):
+    """True when folder may be replaced by step sid: absent, empty, or a step folder this runner wrote for sid."""
+    if not os.path.lexists(folder):
+        return True
+    if os.path.islink(folder) or not os.path.isdir(folder):
+        return False
+    names = os.listdir(folder)
+    if not names:
+        return True
+    if MARK not in names or RECORD not in names:
+        return False
+    try:
+        with open(os.path.join(folder, RECORD)) as stream:
+            record = json.load(stream)
+    except (OSError, ValueError):
+        return False
+    return isinstance(record, dict) and record.get("step") == sid
+
+
+def claim(step, ctx):
+    """The step's folder, refused when it holds anything this runner did not write for the step."""
+    final = os.path.join(ctx.work, step["id"])
+    if not owned(final, step["id"]):
+        raise Refused(f"{final} is not a folder this runner wrote for {step['id']} (no {MARK} marker and matching "
+                      f"{RECORD}); move it away or choose another --work")
+    return final
+
+
+def inside(path, folder):
+    path, folder = os.path.realpath(path), os.path.realpath(folder)
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def check_overlap(ctx):
+    """The work folder holds only derived data: it may not overlap the player's inputs, nor hold the repository."""
+    sources = ([("--inputs", ctx.inputs)] if ctx.inputs else []) + \
+        [(f"input role {role}", path) for role, path in sorted(ctx.roles.items())]
+    for label, path in sources:
+        if inside(ctx.work, path) or inside(path, ctx.work):
+            raise Refused(f"--work overlaps {label}: a step folder could replace the player's files")
+    if inside(ctx.repo, ctx.work):
+        raise Refused("--work overlaps the repository (--repo is inside it)")
+
+
+def staging(work, sid, kind):
+    """A new staging folder for one run: never an earlier run's, never someone else's."""
+    return tempfile.mkdtemp(prefix=f".{sid}.{kind}-", dir=work)
+
+
+def previous(work, sid):
+    return os.path.join(work, f".{sid}.previous")
+
+
+def recover(work, sid):
+    """Finish a publish that was interrupted: restore WORK/.ID.previous when WORK/ID is gone, else drop it."""
+    backup, final = previous(work, sid), os.path.join(work, sid)
+    if not os.path.lexists(backup):
+        return None
+    if not owned(backup, sid):
+        raise Refused(f"{backup} is not a folder this runner wrote for {sid}; move it away")
+    if not os.listdir(backup):
+        os.rmdir(backup)                      # an empty WORK/ID set aside: nothing to restore
+        return None
+    if os.path.isdir(final) and not os.path.islink(final) and not os.listdir(final):
+        os.rmdir(final)                       # an empty folder is nothing to keep
+    if not os.path.lexists(final):
+        os.rename(backup, final)
+        return "restored"
+    if not owned(final, sid):
+        raise Refused(f"{final} is not a folder this runner wrote for {sid}; move it away")
+    shutil.rmtree(backup)                     # the new result was published before the interruption
+    return "dropped"
+
+
+def publish(temp, final, sid, hasher):
+    """Put the verified staged folder in place of WORK/ID so that a failure at any point keeps a good result."""
+    backup = previous(os.path.dirname(final), sid)
+    if os.path.lexists(backup):
+        raise Refused(f"{backup} is in the way; run plan to recover it first")
+    had = os.path.lexists(final)
+    real_temp = os.path.realpath(temp)
+    try:
+        if had:
+            os.rename(final, backup)
+        os.rename(temp, final)
+    except BaseException:
+        if had and not os.path.lexists(final) and os.path.lexists(backup):
+            os.rename(backup, final)          # if this fails too, the next start restores it
+        raise
+    hasher.moved(real_temp, final)
+    if had:
+        shutil.rmtree(backup)                 # if this fails, the next start removes it
+
+
+def absent(step, record):
+    """What the step needs and does not have: inputs (with their reference), tool files and tools."""
+    gone = [f"input {n} ({step['inputs'][n]})" for n, h in record["inputs"].items() if h is None]
+    gone += [f"tool file {t}" for t, h in record["tool_files"].items() if h is None]
+    gone += [f"tool {t}" for t, h in record["tools"].items() if h is None]
+    return gone
+
+
 def run_step(step, ctx):
     work, repo = ctx.work, ctx.repo
     record, paths = wanted_record(step, ctx)
-    final = os.path.join(work, step["id"])
-    temp = os.path.join(work, f".{step['id']}.running")
-    shutil.rmtree(temp, ignore_errors=True)
-    os.makedirs(temp)
+    gone = absent(step, record)              # rechecked now that every producer has run
+    if gone:
+        raise Refused(f"step {step['id']} not run: missing {', '.join(gone)}")
+    final = claim(step, ctx)
+    temp = staging(work, step["id"], "running")
     argv = [expand(a, paths, os.path.abspath(temp), ctx) for a in step["cmd"]]
     env = dict(os.environ, PORT_DERIVE_STEP=step["id"], PORT_DERIVE_OUT=os.path.abspath(temp))
     env.update({f"PORT_TOOL_{name.upper()}": ctx.tools[name] for name in step["tools"]})
@@ -407,10 +543,11 @@ def run_step(step, ctx):
         json.dump(record, stream, indent=1)
     with open(os.path.join(temp, MARK), "w") as stream:
         stream.write("Derived from the player's own game files by a local build step. Never ship or commit.\n")
-    shutil.rmtree(final, ignore_errors=True)
-    real_temp = os.path.realpath(temp)
-    os.rename(temp, final)
-    ctx.hasher.moved(real_temp, final)
+    try:
+        publish(temp, final, step["id"], ctx.hasher)
+    except BaseException:
+        shutil.rmtree(temp, ignore_errors=True)
+        raise
     return record
 
 
@@ -418,6 +555,9 @@ def adopt(step, ctx, source, move=False):
     work = ctx.work
     if os.path.islink(source) or not os.path.isdir(source):
         raise Refused(f"--from {source} is not a folder")
+    final = claim(step, ctx)
+    if inside(source, final) or inside(final, source):
+        raise Refused(f"--from {source} overlaps the step's folder {final}")
     missing = [o for o in step["outputs"] if not os.path.exists(os.path.join(source, o))]
     if missing:
         raise Refused(f"--from {source} lacks {', '.join(missing)}")
@@ -425,19 +565,20 @@ def adopt(step, ctx, source, move=False):
     absent = [n for group in ("inputs", "tool_files", "tools") for n, h in record[group].items() if h is None]
     if absent:
         raise Refused(f"cannot record {step['id']}: missing {', '.join(absent)}")
-    final = os.path.join(work, step["id"])
-    temp = os.path.join(work, f".{step['id']}.adopting")
-    shutil.rmtree(temp, ignore_errors=True)
-    os.makedirs(temp)
-    for rel in step["outputs"]:
-        src, dst = os.path.join(source, rel), os.path.join(temp, rel)
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        if move:
-            os.rename(src, dst)
-        elif os.path.isdir(src):
-            shutil.copytree(src, dst, symlinks=True)
-        else:
-            shutil.copyfile(src, dst)
+    temp = staging(work, step["id"], "adopting")
+    try:
+        for rel in step["outputs"]:          # --move links: the originals stay until the result is published
+            src, dst = os.path.join(source, rel), os.path.join(temp, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.isdir(src):
+                shutil.copytree(src, dst, symlinks=True, copy_function=link_or_copy if move else shutil.copy2)
+            elif move:
+                link_or_copy(src, dst)
+            else:
+                shutil.copyfile(src, dst)
+    except BaseException:
+        shutil.rmtree(temp, ignore_errors=True)
+        raise
     record["outputs"] = file_hashes(temp, ctx.hasher)
     record["unchanged"] = keep_times(temp, final, record["outputs"], ctx.hasher)
     record["adopted"] = {"from": os.path.abspath(source), "moved": move}
@@ -446,33 +587,90 @@ def adopt(step, ctx, source, move=False):
         json.dump(record, stream, indent=1)
     with open(os.path.join(temp, MARK), "w") as stream:
         stream.write("Derived from the player's own game files by a local build step. Never ship or commit.\n")
-    shutil.rmtree(final, ignore_errors=True)
-    real_temp = os.path.realpath(temp)
-    os.rename(temp, final)
-    ctx.hasher.moved(real_temp, final)
+    try:
+        publish(temp, final, step["id"], ctx.hasher)
+    except BaseException:
+        shutil.rmtree(temp, ignore_errors=True)
+        raise
+    if move:                                 # published: now the originals go
+        for rel in step["outputs"]:
+            src = os.path.join(source, rel)
+            if os.path.isdir(src) and not os.path.islink(src):
+                shutil.rmtree(src)
+            else:
+                os.remove(src)
     return record
 
 
-def guard(work, trees):
-    hasher = Hasher(os.path.join(work, CACHE))
-    derived = set()
-    for base, dirs, files in os.walk(work):
-        if RECORD in files:
-            with open(os.path.join(base, RECORD)) as stream:
-                derived |= {h for h in json.load(stream).get("outputs", {}).values() if h}
-    problems = []
+def link_or_copy(src, dst):
+    try:
+        os.link(src, dst, follow_symlinks=False)
+    except OSError:                          # another filesystem, or links not allowed: copy instead
+        shutil.copy2(src, dst, follow_symlinks=False)
+
+
+def walk_error(error):
+    raise error
+
+
+def scan_roots(trees):
+    """Refuse a root that does not exist; a root may be a folder or a single file."""
     for tree in trees:
-        for base, dirs, files in os.walk(tree):
-            dirs[:] = [d for d in dirs if d != ".git"]
-            if MARK in files:
-                problems.append(f"{base}: a derived-data folder ({MARK})")
-                dirs[:] = []
-                continue
+        if not os.path.exists(tree):
+            raise Refused(f"{tree}: no such file or folder")
+
+
+def scan_files(tree, skip_dir=None):
+    """(base, files) for a folder root, walked without .git, sorted, stopping on any read error; a file root alone."""
+    if not os.path.isdir(tree):
+        yield os.path.dirname(tree), [os.path.basename(tree)]
+        return
+    for base, dirs, files in os.walk(tree, onerror=walk_error):
+        dirs[:] = sorted(d for d in dirs if d != ".git")
+        if skip_dir and skip_dir(base, files):
+            dirs[:] = []
+            continue
+        yield base, sorted(files)
+
+
+def guard(work, trees, marker_only=False):
+    """(problems, stats): derived files in the trees, and how many files, records and outputs were compared."""
+    if not os.path.isdir(work):
+        raise Refused(f"--work {work}: not a folder")
+    scan_roots(trees)
+    hasher = Hasher(os.path.join(work, CACHE))
+    derived, records, outputs = set(), 0, 0
+    if not marker_only:
+        for base, files in scan_files(work):
+            if RECORD in files:
+                with open(os.path.join(base, RECORD)) as stream:
+                    hashes = [h for h in json.load(stream).get("outputs", {}).values() if h]
+                records += 1 if hashes else 0
+                outputs += len(hashes)
+                derived |= set(hashes)
+        if not derived:
+            raise Refused(f"--work {work}: no step records with outputs to compare against; run the steps first, or "
+                          f"give --marker-only to check only for {MARK} folders")
+    problems, checked = [], 0
+
+    def marked(base, files):
+        if MARK in files:
+            problems.append(f"{base}: a derived-data folder ({MARK})")
+            return True
+        return False
+
+    for tree in trees:
+        for base, files in scan_files(tree, marked):
             for name in files:
                 path = os.path.join(base, name)
-                if os.path.isfile(path) and not os.path.islink(path) and hasher.file(path) in derived:
+                if os.path.islink(path) and path != tree or not os.path.isfile(path):
+                    continue
+                checked += 1
+                if not marker_only and hasher.file(path) in derived:
                     problems.append(f"{path}: identical to a derived output")
-    return problems
+    if not checked and not problems:
+        raise Refused("no files to check in " + ", ".join(trees))
+    return problems, {"checked": checked, "records": records, "outputs": outputs}
 
 
 LEAK_BLOCK = 1 << 23
@@ -513,21 +711,27 @@ def holds(path, needles):
 
 
 def leaks(work, trees, paths=()):
+    for flag, path in [("--work", work)] + [("--path", p) for p in paths]:
+        if not os.path.exists(path):
+            raise Refused(f"{flag} {path}: no such file or folder")
+    scan_roots(trees)
     needles = leak_needles(work, paths)
     problems, scanned = [], 0
     for tree in trees:
         name = os.path.basename(os.path.normpath(tree))
-        for base, dirs, files in os.walk(tree):
-            dirs[:] = sorted(d for d in dirs if d != ".git")
-            for file in sorted(files):
+        for base, files in scan_files(tree):
+            for file in files:
                 path = os.path.join(base, file)
-                if file in (RECORD, CACHE) or os.path.islink(path) or not os.path.isfile(path):
+                if file in (RECORD, CACHE) or os.path.islink(path) and path != tree or not os.path.isfile(path):
                     continue
                 scanned += 1
                 label = holds(path, needles) if needles else None
                 if label:
                     rel = os.path.relpath(path, tree).replace(os.sep, "/")
-                    problems.append(f"{name}/{rel}: holds {label}'s path")
+                    problems.append(f"{name}/{rel}: holds {label}'s path" if rel != "." else
+                                    f"{name}: holds {label}'s path")
+    if not scanned:
+        raise Refused("no files to scan in " + ", ".join(trees))
     return problems, scanned
 
 
@@ -574,12 +778,14 @@ def main(argv=None):
             p.add_argument("--only", action="append", default=[])
             p.add_argument("--force", action="store_true")
     p = sub.add_parser("guard")
-    p.add_argument("--work", required=True)
-    p.add_argument("trees", nargs="+")
+    p.add_argument("--work", required=True, help="the derived-data folder whose step records are compared")
+    p.add_argument("--marker-only", action="store_true",
+                   help=f"check only for {MARK} folders, without a record inventory to compare against")
+    p.add_argument("trees", nargs="+", metavar="TREE", help="a folder or a single file to check")
     p = sub.add_parser("leaks")
     p.add_argument("--work", required=True)
     p.add_argument("--path", action="append", default=[], help="another private folder, such as the game folder")
-    p.add_argument("trees", nargs="+")
+    p.add_argument("trees", nargs="+", metavar="TREE", help="a folder or a single file to scan")
     args = ap.parse_args(argv)
     try:
         if args.action == "leaks":
@@ -590,10 +796,13 @@ def main(argv=None):
                   "private path)")
             return 1 if problems else 0
         if args.action == "guard":
-            problems = guard(args.work, args.trees)
+            problems, stats = guard(args.work, args.trees, args.marker_only)
             for line in problems:
                 print(f"DERIVED {line}")
-            print(f"derive guard: {'FAIL' if problems else 'PASS'} ({len(problems)} derived files)")
+            against = (f"for {MARK} folders only, --marker-only" if args.marker_only else
+                       f"against {stats['outputs']} outputs from {stats['records']} step records")
+            print(f"derive guard: {'FAIL' if problems else 'PASS'} ({len(problems)} derived files; "
+                  f"{stats['checked']} files checked {against})")
             return 1 if problems else 0
         roles = pairs(args.input, args.input_map, "role")
         if not args.inputs and not roles:
@@ -601,7 +810,12 @@ def main(argv=None):
         repo = args.repo or os.path.dirname(os.path.abspath(args.steps))
         os.makedirs(args.work, exist_ok=True)
         ctx = Context(args.work, repo, args.inputs, roles, pairs(args.tool, args.tool_map, "tool"), args.rehash)
+        if args.action != "plan":
+            check_overlap(ctx)
         try:
+            for step in load(args.steps):    # finish any publish a crash interrupted, before anything reads WORK/ID
+                if recover(args.work, step["id"]) == "restored":
+                    print(f"restored {step['id']:16} the last good result from an interrupted publish")
             if args.action == "adopt":
                 match = [s for s in load(args.steps) if s["id"] == args.step]
                 if not match:
@@ -617,6 +831,9 @@ def main(argv=None):
             blocked = [s["id"] for s, state, _ in rows if state == "blocked"]
             if blocked:
                 raise Refused(f"blocked: {', '.join(blocked)}; nothing run")
+            for step, state, _ in rows:           # every folder a step will replace is the runner's own, first
+                if state == "run":
+                    claim(step, ctx)
             for step, state, _ in rows:
                 if state == "run":
                     record = run_step(step, ctx)
