@@ -1,0 +1,113 @@
+# capture
+
+A generic headless capture harness for the Godot ports: a hidden display, frame dumps, image sanity checks and a
+frame-time bench with p99 reporting. Nothing in it knows about any title; scenes, paths and output folders are
+arguments. Generalised from kz2-godot's capture.sh, ci/visual.sh, station_bench and station_report.
+
+| File | What it does |
+|---|---|
+| `run.sh` | Runs a command on a hidden Xvfb display with Mesa software rendering (llvmpipe GL, or lavapipe Vulkan for Forward+), optionally under openbox |
+| `frames.gd` | Godot `--script`: loads a scene and writes PNGs of chosen frames, plus `frames.json` |
+| `checks.py` | Nonblank, spatial and known-region colour checks on PNG frames |
+| `bench.gd` | Godot `--script`: samples frame interval, viewport CPU and GPU time, draw calls, primitives |
+| `bench_report.py` | Percentiles (nearest rank) per view, a pass or fail against a p99 target, a Markdown table |
+| `test/` | A synthetic Godot project and `run_test.sh`, the end-to-end test; no game data |
+
+Everything runs inside the shared shell: `nix develop ./nix`. Python parts use the standard library and
+`fidelity/png.py`.
+
+## Hidden display
+
+```sh
+capture/run.sh [--size 1920x1080] [--wm] [--vulkan | --gpu] [--mesa DIR] [--icd FILE] [--timeout 300] -- COMMAND [ARGS...]
+```
+
+- **Display:** run.sh starts Xvfb on a free display, which it gets from `-displayfd`, so parallel runs don't clash. It exports `DISPLAY`.
+- **Software rendering:**
+  - by default, GL goes to Mesa llvmpipe from `$PORT_MESA`, for the Compatibility renderer;
+  - `--vulkan` makes Mesa lavapipe (`$PORT_VULKAN_ICD`, or `--icd FILE`) the only visible Vulkan driver, for Forward+ and Mobile. Pass Godot `--rendering-driver vulkan --rendering-method forward_plus`;
+  - `--gpu` keeps the host's drivers, and can't be combined with `--vulkan`.
+- **`--wm`:** starts openbox first, for tests that need focus, fullscreen or a window list.
+- **Exit status:** run.sh returns the command's status, or 124 after `--timeout`, or 2 on its own bad options.
+- **Cleanup:** it stops only the Xvfb and openbox it started.
+
+## Frames and checks
+
+```sh
+capture/run.sh --vulkan -- godot --path PROJECT --display-driver x11 --windowed --resolution 640x360 \
+  --rendering-driver vulkan --rendering-method forward_plus --fixed-fps 60 --audio-driver Dummy \
+  --script "$PWD/capture/frames.gd" -- --scene res://scene.tscn --out /abs/out --frames 5,30
+python3 capture/checks.py /abs/out/frame_00005.png --grid 4x4 --min-busy 6 \
+  --expect clear:10,10,40,20=#10171f --expect marker:200,60,60,60=#d04040~6
+```
+
+- **Running the scripts:** `--script` takes the absolute path of a script outside the port's project, so a port uses these in place and needn't copy them.
+- **Frame timing:** `--fixed-fps` makes frame N the same game time on every run.
+- **`frames.json`:** records the renderer, driver, API version and adapter, so a check can require, for example, Forward+ on lavapipe (`"adapter": "llvmpipe ...`).
+- **`checks.py` checks:**
+  - **nonblank:** at least `--min-colors` colours and a luminance standard deviation of at least `--min-stddev`;
+  - **spatial:** at least `--min-busy` grid cells holding more than one colour;
+  - **expect:** the mean colour of each named rectangle is within the tolerance (default 8 per channel).
+- **Exit codes:** 0 pass, 1 fail, 2 bad input. `--json` writes the details.
+
+## Render spine (RenderingDevice textures through Texture2DRD)
+
+A route B port draws natively into RenderingDevice textures and shows them in Godot through `Texture2DRD`. The same
+tools check that path:
+1. capture the port's scene with `frames.gd` on Forward+ (`run.sh --vulkan`);
+2. check it with `checks.py`: the colour expectations where the port knows what it drew, `--grid`/`--min-busy` for
+   "something was drawn", and `--min-colors` lowered for flat test patterns;
+3. assert Forward+ and the adapter from `frames.json`.
+
+The fixture `test/project/rd.tscn` is the reference. A compute shader on the main RenderingDevice writes four
+quadrant colours, computed from the pixel position, into a 64x32 RGBA8 texture. A `TextureRect` shows it full
+screen through `Texture2DRD`. The scene prints `rd.gd: Texture2DRD shown` once the texture is attached, or
+`rd.gd: no RenderingDevice` under Compatibility, which has none.
+
+## Frame-time bench
+
+```sh
+godot --path PROJECT --display-driver x11 --fullscreen --resolution 1920x1080 \
+  --rendering-driver vulkan --rendering-method forward_plus --audio-driver Dummy \
+  --script "$PWD/capture/bench.gd" -- --scene res://scene.tscn --out /abs/bench.json --warmup 90 --samples 240
+python3 capture/bench_report.py /abs/bench.json --target-ms 16.7 \
+  --expect-renderer forward_plus --expect-size 1920x1080 --require-focus
+```
+
+- **The target:** the default is the ports' bar: p99 at or under 16.7 ms at 1080p with Forward+ (the recomps' desktop renderer; Compatibility is not used for them). Pass `--expect-*` so a run at another size or renderer can't pass by accident.
+- **What bench.gd does:**
+  - turns vsync off and uncaps the frame rate;
+  - refuses `--fixed-fps` and headless runs;
+  - counts frames sampled without window focus;
+  - writes a PNG of each view beside the JSON, so you can check what was measured.
+- **Several views:** if the scene's root has `bench_view_count()` and `set_bench_view(index)`, each view is warmed up and sampled in turn.
+- **GPU timings:** they come from a real display on real hardware, not from run.sh. Book the GPU like any other GPU run. Under llvmpipe or lavapipe, a bench only shows that the pipeline works, though lavapipe does report GPU timestamps.
+
+## Tests
+
+```sh
+python3 -m unittest discover -s capture              # 11 synthetic tests, no display needed
+nix develop ./nix -c capture/test/run_test.sh        # end to end on Xvfb, llvmpipe and lavapipe, about 11 s
+```
+
+**`run_test.sh`:**
+- runs everything below twice: Compatibility on llvmpipe, and Forward+ on lavapipe;
+- renders `test/project`: four unshaded colour quads at known pixel places, plus spinning lit cubes;
+- dumps frames 5 and 30 and checks them, including every quad's colour;
+- runs three negative controls: identical frames, a wrong colour, and an impossible busy-cell count;
+- requires each run's `frames.json` to name the expected renderer and a Mesa software adapter;
+- runs a two-view bench and its report, and checks that a wrong `--expect-renderer` fails;
+- **render spine:**
+  - captures `rd.tscn` on Forward+ (lavapipe), and requires the four quadrant colours exactly where the compute
+    shader put them, Forward+ and llvmpipe in `frames.json`, and the scene's "shown" line;
+  - runs the same scene under Compatibility, where there's no RenderingDevice, and requires the same checks to
+    fail;
+- checks that run.sh refuses `--vulkan` with `--gpu` and a missing ICD.
+
+`nix flake check ./nix` runs the unit tests, and this end-to-end test as the check `capture`.
+
+## Limits
+
+- **Platform:** only Linux and X11 are tested.
+- **What the checks catch:** they find blank, collapsed and misplaced output. Matching against a reference image is fidelity/'s job.
+- **Not moved yet:** kz2-godot's KZ2-specific CI fixtures (check_visual's split panels, check_session, check_profile, check_desktop and others in moves.md step 3). They can be rebuilt on top of this harness. check_visual depends on the generation store, which moves with pack/ in step 5.

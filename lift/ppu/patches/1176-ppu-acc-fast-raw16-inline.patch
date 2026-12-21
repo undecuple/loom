@@ -1,0 +1,25 @@
+Under the fast-accessor switch of patch 2236 (off by default), the quadword raw accessors vm_raw_ld16 and vm_raw_st16
+are always_inline like the scalar accessors, by an always_inline declaration ahead of their definitions in the lifter
+preamble. Their bodies are unchanged, and without the define the preamble preprocesses to exactly the code of before.
+It changes generated code, so it needs a relift.
+
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index 9c08495..f794cfe 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -145,6 +145,15 @@ int      ppu_stdcx64(uint64_t addr, uint64_t expected, uint64_t val);
+ extern "C" {
+ #endif
+ extern uint8_t* vm_base;
++/* KZ3 patch 1176 (tools/smoke/test_ppu_acc_raw16.sh), only with -DKZ3_PPU_ACC_FAST=1 (patch 2236's switch): the
++ * quadword raw accessors below (lvx/stvx and the other 16-byte vector loads and stores) are always inlined too.
++ * Patch 2236 made the scalar accessors always_inline but left these two plain static inline, so GCC still kept one
++ * out-of-line copy per lifted TU (57 x vm_raw_st16 in kz3.exe; vm_raw_ld16 0.4 % of the main thread, 2026-12-13
++ * profile). A declaration with the attribute ahead of the definitions; the bodies are unchanged. */
++#if defined(KZ3_PPU_ACC_FAST) && KZ3_PPU_ACC_FAST
++static inline __attribute__((always_inline)) void vm_raw_ld16(void* dst, uint64_t ea);
++static inline __attribute__((always_inline)) void vm_raw_st16(uint64_t ea, const void* src);
++#endif
+ /* Raw (guest byte order) accesses for the byte-reversed and vector forms:
+  * aligned ones single-copy atomic, as on Cell -- the same rule as
+  * runtime/memory/guest_mem_atomic.h, which the generated code cannot include. */

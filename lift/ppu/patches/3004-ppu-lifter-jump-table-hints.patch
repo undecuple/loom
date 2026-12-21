@@ -1,0 +1,40 @@
+Jump-table hints for switch dispatchers the automatic scan cannot resolve. discover_jump_tables follows register
+definitions, not stack spills, so a dispatcher whose table base was spilled to the stack and reloaded was not found,
+and the lifter emitted a halt for its cases. PPU_JT_HINTS names a file of "DISPATCHER BASE COUNT [abs|rel]" lines; the
+lifter reads each table from the image and uses its case targets. Without the variable nothing changes. A better fix
+would teach the scan stack spills.
+
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index 2eb133e..ea91a8a 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -5173,6 +5173,29 @@ def discover_jump_tables(all_insns, read_u32, toc, text_lo, text_hi, func_starts
+                     best, best_key = targets, _key
+         if best:
+             tables[all_insns[i].addr] = sorted(set(best))
++    # KZ3 patch 3004: hand-supplied jump tables for dispatchers the scan above cannot resolve, e.g. a table base
++    # spilled to the stack and reloaded before the dispatch (KZ3 1.14 func_00E67F48: `std r11,0x2D0(r1)` ...
++    # `ld r27,0x2D0(r1); lwzx r0,r9,r27; extsw; add r27,r0,r27; mtctr r27; bctr`). PPU_JT_HINTS names a file with
++    # one "DISPATCHER BASE COUNT [abs|rel]" per line (hex or decimal, '#' comments): COUNT 32-bit entries at BASE,
++    # each a case address (abs) or a signed offset from BASE (rel, the default). A hint replaces any table found.
++    _hp = _os.environ.get("PPU_JT_HINTS")
++    if _hp:
++        for _ln in open(_hp):
++            _f = _ln.split('#')[0].split()
++            if len(_f) < 3:
++                continue
++            _d, _b, _c = (int(x, 0) for x in _f[:3])
++            _rel = len(_f) < 4 or _f[3] == 'rel'
++            _ts = []
++            for _k in range(_c):
++                _w = read_u32(_b + 4 * _k)
++                if _w is None:
++                    break
++                _ts.append((_b + (_w - (1 << 32) if _w & 0x80000000 else _w)) & 0xFFFFFFFF if _rel else _w)
++            _ok = [t for t in _ts if text_lo <= t < text_hi and t % 4 == 0]
++            print(f"  jump-table hint 0x{_d:X}: {len(_ok)}/{_c} case targets from 0x{_b:X}")
++            if _ok:
++                tables[_d] = sorted(set(_ok))
+     return tables
+ 
+ 

@@ -1,0 +1,3 @@
+# The probe extension's allow-list (synthetic test).
+probe.c
+native/answer.cpp

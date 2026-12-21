@@ -1,0 +1,2 @@
+# The lifted probe's hand-written sources (synthetic test); the lift itself comes in through PORT_LIFT_DIR.
+entry.cpp

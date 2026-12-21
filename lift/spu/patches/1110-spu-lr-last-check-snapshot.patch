@@ -1,0 +1,26 @@
+A last check for the lock-line-reservation-lost event before a reservation is replaced or dropped. A store that
+bypasses the coherency notifiers is seen only by the snapshot compare in the event-status read, and only while the
+reservation is valid; GETLLAR and a failing PUTLLC ended the reservation without that compare, so the event was never
+raised and an SPU waiting for it slept. spu_context gains the history fields of a new last check (on the SPU's own
+thread: valid reservation and line changed under the snapshot means invalidate once and raise the event) and of an
+opt-in stall snapshot that reports, per context, the reservation, events and a classification. The check itself is in
+the runtime, which is not carried.
+
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -301,6 +301,14 @@
+     uint32_t atomic_stat;      /* last atomic op result -> MFC_RdAtomicStat */
+     uint64_t dbg_getllar;      /* SPU_PUTLLC_WHY: GETLLARs issued      */
+     uint8_t  resv_line[128];   /* snapshot of the line at GETLLAR time */
++    /* KZ3 patch 1110: lock-line event history for the KZ3_LR_SNAP stall
++     * snapshot (spu_coherency.c). Written with relaxed atomics, read racy. */
++    uint32_t lr_raise_n;       /* SPU_EVENT_LR raised on this SPU            */
++    uint32_t lr_last_src;      /* SPU_LR_SRC_* of the last raise             */
++    uint32_t lr_last_line;     /* line of the last raise                     */
++    uint32_t lr_ack_n;         /* WrEventAck writes with the LR bit          */
++    uint32_t lr_putllc_ok_ea;  /* line of the last committed PUTLLC          */
++    uint32_t lr_putllc_fail_n; /* failed PUTLLCs                             */
+ 
+     /* SPURS policy-module run mode (spurs_policy.c): nonzero while a lifted
+      * policy module runs under the HLE'd kernel handoff. spu_indirect_branch

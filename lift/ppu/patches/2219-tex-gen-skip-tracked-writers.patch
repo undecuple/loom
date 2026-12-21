@@ -1,0 +1,42 @@
+The lifter part of a change that lets a texture cache trust tracked writers instead of re-hashing textures: a new page
+bit NOTE_ST, set beside the store-note bit of patch 2082 only while the feature is on, makes a lifted inline store
+(vm_mm_st_ok) whose first byte lies on such a page take the out-of-line vm_write*, which notes after the store. Every
+inline store pays one byte load and a not-taken branch even with the feature off; with it off no page has the bit and
+nothing is diverted. It changes template code, so it needs a relift.
+
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index 2d58f46..1353026 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -192,6 +192,7 @@ extern uint32_t ppu_hle_inject_base;
+ extern uint32_t             g_barrier_sync_watch;
+ extern uint32_t             g_null_sweep_hi;
+ extern const unsigned char* g_spu_coh_bits;   /* SPU-reserved lines, NULL until the first */
++extern unsigned char        g_ppu_vm_page[65536];   /* KZ3 patch 2219: the NOTE_ST bit (0x20) of vm_mm_st_ok */
+ #ifdef __cplusplus
+ }
+ #endif
+@@ -221,6 +222,7 @@ static inline ppu_mm ppu_mm_take(void)
+     m.poll = ppu_hle_inject_base + 0x2008u;   /* the gcm ref-poll word: vm_read32 */
+     return m;
+ }
++/* ---- KZ3 patch 2219 begin: inline store gate (tools/smoke/test_tex_gen_skip.sh compiles this block) ---- */
+ /* [ea, ea + n) inside [0x10000, 0x10000 + span). Below 0x10000 the 32-bit
+  * subtraction wraps past any span. Signed, so span - n is computed once per
+  * function and a span of 0 still turns everything away. */
+@@ -239,8 +241,15 @@ static inline int vm_mm_st_ok(const ppu_mm* m, uint32_t ea, uint32_t n)
+         return 0;
+     const unsigned char* bits = g_spu_coh_bits;
+     if (bits) { const uint32_t line = ea >> 7; if ((bits[line >> 3] >> (line & 7)) & 1u) return 0; }
++    /* KZ3 patch 2219: a page with the NOTE_ST bit (0x20, set next to NOTE only under KZ3_TEX_GEN_SKIP: the RSX
++     * local window, and IO-mapped pages the texture cache skips; cellGcmSys.c) takes the out-of-line vm_write*,
++     * which notes after the store (patch 2082). The inline fast path wrote there with no note, so the texture cache
++     * could not trust location 0. With the switch off no page has the bit: one byte load per store, no diversion.
++     * Only the first byte's page is tested, as VM_STORE_NOTE does. */
++    if (__builtin_expect(__atomic_load_n(&g_ppu_vm_page[ea >> 16], __ATOMIC_RELAXED) & 0x20u, 0)) return 0;
+     return 1;
+ }
++/* ---- KZ3 patch 2219 end ---- */
+ static inline uint8_t vm_read8_mm(const ppu_mm* m, uint64_t a)
+ {
+     const uint32_t ea = (uint32_t)a;

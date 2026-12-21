@@ -1,0 +1,12 @@
+# The SPU lifter files carried in ps3recomp/ (lift/ppu/pin_series.py --files): the lifter, its helpers and the
+# headers the lifted code includes.
+include/ps3emu/endian.h
+include/ps3emu/log_first.h
+include/ps3emu/ps3types.h
+runtime/spu/spu_context.h
+runtime/spu/spu_helpers.h
+tools/find_spu_functions.py
+tools/lift_jobmods.py
+tools/spu_disasm.py
+tools/spu_lifter.py
+tools/wrap_spu_elf.py

@@ -1,0 +1,47 @@
+A channel sink for shadow SPU contexts, used to verify a native rewrite of a job against the lifted code: the job runs
+a second time on a shadow context that must never reach the runtime. spu_context gains, at its end, a shadow flag and
+a sink pointer, both zero after init. With a sink set, channel reads, writes and counts go to the sink before any
+implementation, kernel service calls go to the sink's handlers, and halt, stop and restart go to its abort; the shadow
+flag keeps the context out of job-call bookkeeping. Real contexts pay one predicted field test per channel op.
+
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -224,6 +224,7 @@
+  * -----------------------------------------------------------------------*/
+ /* KZ3 patch 1124: entries of the context's dispatch cache (a power of two). */
+ #define SPU_DCACHE_ENTRIES 512u
++struct spu_chan_sink;   /* KZ3 patch 1180, below */
+ typedef struct spu_context {
+     /* 128 general-purpose 128-bit registers */
+     SPU_ALIGN16 u128 gpr[128];
+@@ -508,8 +509,30 @@
+         int32_t  image, ovl, task;
+         int32_t  reloc, reloc_delta;   /* v0.19 #636: a relocatable answer and the reloc_delta a hit repeats */
+     } dcache[SPU_DCACHE_ENTRIES];  /* no over-alignment: contexts come from malloc and live on job stacks */
++
++    /* KZ3 patch 1180: a shadow context (a native job's verify run on a copy of the job's inputs). chan_sink != NULL
++     * sends every channel op of this context (spu_wrch / spu_rdch / spu_rchcnt), every HLE kernel service it reaches
++     * through the resolver (selectWorkload, exitToKernel, the taskset syscall) and every halt / stop / non-local
++     * restart to the sink instead of the runtime: such a context can never move guest memory, touch the MFC engine or
++     * the reservation registry, or appear in a job capture. nj_shadow = 1 keeps it out of the job-call bracket (patch
++     * 1141's open/close), so a shadow run inside a real job call leaves the real bracket alone. Both zero from
++     * spu_context_init (every real context): one predicted field test per channel op. Kept last. */
++    uint8_t nj_shadow;
++    struct spu_chan_sink* chan_sink;
+ } spu_context;
+ 
++/* KZ3 patch 1180: where a shadow context's channel ops and kernel services go. `hle` is called with ctx->pc at the
++ * service address; it either serves it (sets r3 and returns with ctx->pc = the link, as the HLE does) or aborts.
++ * `abort` must not return (it longjmps to the sink owner's frame); why: SPU_SINK_* below. */
++typedef struct spu_chan_sink {
++    void (*wrch)(struct spu_chan_sink*, spu_context*, uint32_t ch, u128 v);
++    u128 (*rdch)(struct spu_chan_sink*, spu_context*, uint32_t ch);
++    uint32_t (*rchcnt)(struct spu_chan_sink*, spu_context*, uint32_t ch);
++    void (*hle)(struct spu_chan_sink*, spu_context*, uint32_t pc);
++    void (*abort)(struct spu_chan_sink*, spu_context*, int why);
++} spu_chan_sink;
++enum { SPU_SINK_HALT = 1, SPU_SINK_STOP = 2, SPU_SINK_RESTART = 3, SPU_SINK_SYSCALL = 4 };
++
+ /* event_status is written from more than one host thread: the SPU's own
+  * (Sn from a list stall, Tg, its own Lr poll, WrEventAck) and others (a PPU
+  * store or a peer SPU's PUT/PUTLLC raising Lr through spu_coherency.c). A

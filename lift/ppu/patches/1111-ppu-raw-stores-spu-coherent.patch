@@ -1,0 +1,64 @@
+The lifted code's raw stores (stvx/stvxl, stvebx/stvehx/stvewx, stvlx/stvrx, dcbz and the byte-reversed stores) wrote
+straight into guest memory, so unlike vm_write* they neither took the reserved line's lock nor broke an SPU's
+lock-line reservation: a store landing between an SPU PUTLLC's compare and its copy was lost, and an SPU waiting for
+the reservation-lost event learned of the store late or not at all. VM_RAW_ST and vm_raw_st16 now test the reservation
+bitmap and, on a reserved line, commit through ppu_st_coh as vm_write* does (a quadword store is one locked commit);
+dcbz and stvlx/stvrx always do. The new branches sit ahead of the old ones in _translate_op, which are now
+unreachable.
+
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index 6809636..441b6e3 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -151,13 +151,22 @@ extern uint8_t* vm_base;
+ #define VM_RAW_LD(T, ea) ({ const uint8_t* _p = vm_base + (uint32_t)(ea); T _v; \
+     if (!((uintptr_t)_p & (sizeof(T) - 1))) _v = __atomic_load_n((const T*)_p, __ATOMIC_RELAXED); \
+     else memcpy(&_v, _p, sizeof(T)); _v; })
++/* KZ3 patch 1111 (from JonathanDC64/ps3recomp PR #38, adapted): a raw store is a guest store like vm_write*'s,
++ * so on a 128-byte line an SPU has reserved it commits the same way -- under the line's stripe, with the SPU
++ * reservation broken and SPU_EVENT_LR raised (ppu_st_coh, runtime/ppu/ppu_loader.cpp). Without it a stvx, dcbz
++ * or stwbrx that lands between a PUTLLC's compare and its copy is written back over by the PUTLLC (a lost PPU
++ * store), and an SPU waiting on the line hears of it only from the RdEventStat poll. */
++int  spu_coh_is_reserved(uint32_t addr);
++void ppu_st_coh(uint32_t ea, const void* src, uint32_t n);
+ #define VM_RAW_ST(T, ea, val) do { uint8_t* _p = vm_base + (uint32_t)(ea); T _v = (val); \
+-    if (!((uintptr_t)_p & (sizeof(T) - 1))) __atomic_store_n((T*)_p, _v, __ATOMIC_RELAXED); \
++    if (__builtin_expect(spu_coh_is_reserved((uint32_t)(ea)), 0)) ppu_st_coh((uint32_t)(ea), &_v, sizeof(T)); \
++    else if (!((uintptr_t)_p & (sizeof(T) - 1))) __atomic_store_n((T*)_p, _v, __ATOMIC_RELAXED); \
+     else memcpy(_p, &_v, sizeof(T)); } while (0)
+ static inline void vm_raw_ld16(void* dst, uint64_t ea) {   /* quadword-aligned */
+     uint64_t lo = VM_RAW_LD(uint64_t, ea), hi = VM_RAW_LD(uint64_t, ea + 8);
+     memcpy(dst, &lo, 8); memcpy((uint8_t*)dst + 8, &hi, 8); }
+-static inline void vm_raw_st16(uint64_t ea, const void* src) {
++static inline void vm_raw_st16(uint64_t ea, const void* src) {   /* one line: one locked commit (patch 1111) */
++    if (__builtin_expect(spu_coh_is_reserved((uint32_t)ea), 0)) { ppu_st_coh((uint32_t)ea, src, 16); return; }
+     uint64_t lo, hi; memcpy(&lo, src, 8); memcpy(&hi, (const uint8_t*)src + 8, 8);
+     VM_RAW_ST(uint64_t, ea, lo); VM_RAW_ST(uint64_t, ea + 8, hi); }
+ extern int      vm_inline_ok;
+@@ -1617,6 +1626,26 @@ class PPULifter:
+             if v is not None:
+                 return v
+ 
++        # KZ3 patch 1111 (from JonathanDC64/ps3recomp PR #38, adapted): dcbz and the Cell unaligned vector
++        # stores write through ppu_st_coh (runtime/ppu/ppu_loader.cpp: vm_write*'s commit -- the SPU lock-line
++        # stripe and SPU_EVENT_LR on a reserved line, the page store note after it), so a PUTLLC cannot copy
++        # over them; see VM_RAW_ST in the header preamble for the other raw stores. They are taken here, ahead
++        # of their old branches below (kept for the later patches that edit them, now unreachable), because
++        # those patches rewrite the old branches' lines. stvlx/stvrx write one contiguous run of their quadword.
++        if mn == "dcbz":
++            ra, rb = _reg_idx(ops[0]), _reg_idx(ops[1])
++            return (f"{{ static const uint8_t _z[128] = {{0}}; "
++                    f"ppu_st_coh((uint32_t)(({_xea(ra, rb)}) & ~0x7FULL), _z, 128); }}")
++        if mn in ("stvlx", "stvlxl", "stvrx", "stvrxl"):
++            vs = int(ops[0][1:]) if ops[0].startswith("v") else _reg_idx(ops[0])
++            ra, rb = _reg_idx(ops[1]), _reg_idx(ops[2])
++            s = f"(const uint8_t*)&ctx->vr[{vs}]"
++            if mn.startswith("stvl"):   # bytes 0..15-sh of vS to EA..the end of its quadword
++                st = f"ppu_st_coh((uint32_t)ea, {s}, 16u - sh);"
++            else:                       # bytes 16-sh..15 of vS to the start of EA's quadword
++                st = f"if (sh) ppu_st_coh((uint32_t)(ea & ~0xFULL), {s} + (16u - sh), sh);"
++            return f"{{ uint64_t ea = {_xea(ra, rb)}; uint32_t sh = (uint32_t)(ea & 0xF); {st} }}"
++
+         # ------- Arithmetic -------
+         if mn == "li":
+             rd = _reg_idx(ops[0])

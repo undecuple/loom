@@ -1,0 +1,2 @@
+gdext	/port/build.sh gdext {name} --jobs {jobs}
+hold	/port/build.sh hold {name} --jobs {jobs}

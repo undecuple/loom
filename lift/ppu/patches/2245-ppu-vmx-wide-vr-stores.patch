@@ -1,0 +1,198 @@
+Whole-register vr writes of the lifted code as one 16-byte store, under a compile-time switch (off by default). The
+lifter wrote a vr slot as two 8-byte or four 4-byte stores, or built it in a temporary and copied it, and a later
+16-byte load of the slot cannot be forwarded from narrower stores. The lifter now emits macros (PPU_VXOR, PPU_VOR,
+PPU_VAND, PPU_VANDC, PPU_VNOR, PPU_VSEL, PPU_VSPLTW, PPU_VSLDOI, PPU_VPERM); without the switch each expands to
+exactly the statements emitted before, with it each is one 16-byte load per operand, the op in a register and one
+16-byte store, and lvx and the byte-swapping four-lane stores become single 16-byte accesses. Byte and lane order are
+unchanged. Needs a relift. It assumes aligned 16-byte accesses are not torn on the CPUs the port requires.
+
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index 26611ec..2eb133e 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -588,6 +588,59 @@ static inline uint32_t ppu_mcrfs(ppu_context* ctx, int bfa)
+     return field;
+ }
+ 
++/* KZ3 patch 2245 (KZ3_VMX_SSE, port/kz3 option KZ3_PPU_VMX_SSE): whole-register vr writes as ONE 16-byte store.
++ * The lifted code wrote vr slots as two 8-byte or four 4-byte stores (lvx, vxor/vor/vandc/vnor/vsel, vspltw) or built
++ * them on the stack (vperm, vsldoi); a later 16-byte load of the slot (the four-lane helpers of patch 1173, any
++ * movdqu reader) cannot forward from two narrower stores and waits for them to commit, about 12-15 cycles. With the
++ * switch off every PPU_VR_* macro expands to the statements the lifter emitted before (same bytes, same lane order). */
++#if defined(KZ3_VMX_SSE) && defined(__SSE4_1__) && defined(__x86_64__) && defined(__GNUC__)
++#define PPU_VR_WIDE 1
++#include <immintrin.h>
++#define PPU_VR_LD(i)     _mm_loadu_si128((const __m128i*)&ctx->vr[i])
++#define PPU_VR_ST(i, v)  _mm_storeu_si128((__m128i*)&ctx->vr[i], (v))
++/* lvx: the aligned quadword as one load and one store; the bytes are the same as the two 8-byte copies */
++static inline void ppu_raw_ld16_wide(void* dst, uint64_t ea) {
++    _mm_storeu_si128((__m128i*)dst, _mm_loadu_si128((const __m128i*)(vm_base + (uint32_t)ea))); }
++#define vm_raw_ld16 ppu_raw_ld16_wide
++#define PPU_VXOR(D, A, B)  { PPU_VR_ST(D, _mm_xor_si128(PPU_VR_LD(A), PPU_VR_LD(B))); }
++#define PPU_VAND(D, A, B)  { PPU_VR_ST(D, _mm_and_si128(PPU_VR_LD(A), PPU_VR_LD(B))); }
++#define PPU_VOR(D, A, B)   { PPU_VR_ST(D, _mm_or_si128(PPU_VR_LD(A), PPU_VR_LD(B))); }
++#define PPU_VANDC(D, A, B) { PPU_VR_ST(D, _mm_andnot_si128(PPU_VR_LD(B), PPU_VR_LD(A))); }
++#define PPU_VNOR(D, A, B)  { PPU_VR_ST(D, _mm_xor_si128(_mm_or_si128(PPU_VR_LD(A), PPU_VR_LD(B)), _mm_set1_epi32(-1))); }
++#define PPU_VSEL(D, A, B, C) { PPU_VR_ST(D, _mm_or_si128(_mm_andnot_si128(PPU_VR_LD(C), PPU_VR_LD(A)), \
++                                                      _mm_and_si128(PPU_VR_LD(B), PPU_VR_LD(C)))); }
++/* vspltw: raw 32-bit word U of vB to all four words (no byte swap, as before) */
++#define PPU_VSPLTW(D, B, U) { PPU_VR_ST(D, _mm_shuffle_epi32(PPU_VR_LD(B), (U) * 0x55)); }
++/* vsldoi: bytes SH..SH+15 of vA:vB (SH 0..15) */
++#define PPU_VSLDOI(D, A, B, SH) { PPU_VR_ST(D, _mm_alignr_epi8(PPU_VR_LD(B), PPU_VR_LD(A), (SH))); }
++/* vperm: result byte i = byte (c[i] & 15) of vA, or of vB when bit 4 of c[i] is set (bits 5-7 ignored) */
++#define PPU_VPERM(D, A, B, C) { __m128i _c = PPU_VR_LD(C), _ix = _mm_and_si128(_c, _mm_set1_epi8(0x0F)); \
++    PPU_VR_ST(D, _mm_blendv_epi8(_mm_shuffle_epi8(PPU_VR_LD(A), _ix), _mm_shuffle_epi8(PPU_VR_LD(B), _ix), \
++                                 _mm_slli_epi16(_c, 3))); }
++#else
++#define PPU_VXOR(D, A, B)  { uint64_t* d = (uint64_t*)&ctx->vr[D]; uint64_t* a = (uint64_t*)&ctx->vr[A]; \
++    uint64_t* b = (uint64_t*)&ctx->vr[B]; d[0] = a[0] ^ b[0]; d[1] = a[1] ^ b[1]; }
++#define PPU_VAND(D, A, B)  { uint64_t* d=(uint64_t*)&ctx->vr[D]; uint64_t* a=(uint64_t*)&ctx->vr[A]; \
++    uint64_t* b=(uint64_t*)&ctx->vr[B]; for(int i=0;i<2;i++) d[i]=a[i]&b[i]; }
++#define PPU_VOR(D, A, B)   { uint64_t* d = (uint64_t*)&ctx->vr[D]; uint64_t* a = (uint64_t*)&ctx->vr[A]; \
++    uint64_t* b = (uint64_t*)&ctx->vr[B]; d[0] = a[0] | b[0]; d[1] = a[1] | b[1]; }
++#define PPU_VANDC(D, A, B) { uint64_t* d = (uint64_t*)&ctx->vr[D]; uint64_t* a = (uint64_t*)&ctx->vr[A]; \
++    uint64_t* b = (uint64_t*)&ctx->vr[B]; d[0] = a[0] & ~b[0]; d[1] = a[1] & ~b[1]; }
++#define PPU_VNOR(D, A, B)  { uint64_t* d = (uint64_t*)&ctx->vr[D]; uint64_t* a = (uint64_t*)&ctx->vr[A]; \
++    uint64_t* b = (uint64_t*)&ctx->vr[B]; d[0] = ~(a[0] | b[0]); d[1] = ~(a[1] | b[1]); }
++#define PPU_VSEL(D, A, B, C) { uint64_t* d = (uint64_t*)&ctx->vr[D]; uint64_t* a = (uint64_t*)&ctx->vr[A]; \
++    uint64_t* b = (uint64_t*)&ctx->vr[B]; uint64_t* c = (uint64_t*)&ctx->vr[C]; \
++    d[0] = (a[0] & ~c[0]) | (b[0] & c[0]); d[1] = (a[1] & ~c[1]) | (b[1] & c[1]); }
++#define PPU_VSPLTW(D, B, U) { uint32_t* d = (uint32_t*)&ctx->vr[D]; uint32_t val = ((uint32_t*)&ctx->vr[B])[U]; \
++    d[0] = d[1] = d[2] = d[3] = val; }
++#define PPU_VSLDOI(D, A, B, SH) { uint8_t tmp[32]; memcpy(tmp, &ctx->vr[A], 16); memcpy(tmp+16, &ctx->vr[B], 16); \
++    memcpy(&ctx->vr[D], tmp + (SH), 16); }
++#define PPU_VPERM(D, A, B, C) { uint8_t* a = (uint8_t*)&ctx->vr[A]; uint8_t* b = (uint8_t*)&ctx->vr[B]; \
++    uint8_t* c = (uint8_t*)&ctx->vr[C]; uint8_t* d = (uint8_t*)&ctx->vr[D]; uint8_t tmp[16]; \
++    for (int i = 0; i < 16; i++) { uint8_t sel = c[i] & 0x1F; tmp[i] = (sel < 16) ? a[sel] : b[sel - 16]; } \
++    memcpy(d, tmp, 16); }
++#endif
++
+ /* AltiVec register byte order: ctx->vr holds RAW big-endian guest bytes (lvx is
+  * a plain 16-byte memcpy). Byte/word MOVE ops (vperm, vmrgh*, vsldoi, vspltw)
+  * operate on those bytes directly and are endian-correct. But ops that
+@@ -603,6 +656,10 @@ static inline void ppu_vldf4(const void* v, float o[4]) {
+     for (int i = 0; i < 4; i++) { uint32_t b; memcpy(&b, p + i*4, 4); b = ppu_vbswap32(b); memcpy(&o[i], &b, 4); }
+ }
+ static inline void ppu_vstf4(void* v, const float in[4]) {
++#ifdef PPU_VR_WIDE
++    _mm_storeu_si128((__m128i*)v, _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)in),
++        _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12))); return;
++#endif
+     uint8_t* p = (uint8_t*)v;
+     for (int i = 0; i < 4; i++) { uint32_t b; memcpy(&b, &in[i], 4); b = ppu_vbswap32(b); memcpy(p + i*4, &b, 4); }
+ }
+@@ -611,6 +668,10 @@ static inline void ppu_vldu4(const void* v, uint32_t o[4]) {
+     for (int i = 0; i < 4; i++) { uint32_t b; memcpy(&b, p + i*4, 4); o[i] = ppu_vbswap32(b); }
+ }
+ static inline void ppu_vstu4(void* v, const uint32_t in[4]) {
++#ifdef PPU_VR_WIDE
++    _mm_storeu_si128((__m128i*)v, _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)in),
++        _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12))); return;
++#endif
+     uint8_t* p = (uint8_t*)v;
+     for (int i = 0; i < 4; i++) { uint32_t b = ppu_vbswap32(in[i]); memcpy(p + i*4, &b, 4); }
+ }
+@@ -3271,42 +3332,26 @@ class PPULifter:
+             va = int(ops[1][1:])
+             vb = int(ops[2][1:])
+             vc = int(ops[3][1:])
+-            return (f"{{ uint8_t* a = (uint8_t*)&ctx->vr[{va}]; "
+-                    f"uint8_t* b = (uint8_t*)&ctx->vr[{vb}]; "
+-                    f"uint8_t* c = (uint8_t*)&ctx->vr[{vc}]; "
+-                    f"uint8_t* d = (uint8_t*)&ctx->vr[{vd}]; "
+-                    f"uint8_t tmp[16]; "
+-                    f"for (int i = 0; i < 16; i++) {{ "
+-                    f"uint8_t sel = c[i] & 0x1F; "
+-                    f"tmp[i] = (sel < 16) ? a[sel] : b[sel - 16]; }} "
+-                    f"memcpy(d, tmp, 16); }}")
++            return f"PPU_VPERM({vd}, {va}, {vb}, {vc})"
+ 
+         # VMX splat (vspltw, vsplth, vspltb) — duplicate one element across vector
+         if mn == "vspltw":
+             vd = int(ops[0][1:])
+             vb = int(ops[1][1:])
+             uimm = int(ops[2]) & 3
+-            return (f"{{ uint32_t* d = (uint32_t*)&ctx->vr[{vd}]; "
+-                    f"uint32_t val = ((uint32_t*)&ctx->vr[{vb}])[{uimm}]; "
+-                    f"d[0] = d[1] = d[2] = d[3] = val; }}")
++            return f"PPU_VSPLTW({vd}, {vb}, {uimm})"
+ 
+         if mn == "vxor":
+             vd = int(ops[0][1:])
+             va = int(ops[1][1:])
+             vb = int(ops[2][1:])
+-            return (f"{{ uint64_t* d = (uint64_t*)&ctx->vr[{vd}]; "
+-                    f"uint64_t* a = (uint64_t*)&ctx->vr[{va}]; "
+-                    f"uint64_t* b = (uint64_t*)&ctx->vr[{vb}]; "
+-                    f"d[0] = a[0] ^ b[0]; d[1] = a[1] ^ b[1]; }}")
++            return f"PPU_VXOR({vd}, {va}, {vb})"
+ 
+         if mn == "vor":
+             vd = int(ops[0][1:])
+             va = int(ops[1][1:])
+             vb = int(ops[2][1:])
+-            return (f"{{ uint64_t* d = (uint64_t*)&ctx->vr[{vd}]; "
+-                    f"uint64_t* a = (uint64_t*)&ctx->vr[{va}]; "
+-                    f"uint64_t* b = (uint64_t*)&ctx->vr[{vb}]; "
+-                    f"d[0] = a[0] | b[0]; d[1] = a[1] | b[1]; }}")
++            return f"PPU_VOR({vd}, {va}, {vb})"
+ 
+         # VMX merge (vmrgh{b,h,w} / vmrgl{b,h,w}) -- interleave the HIGH (elements
+         # 0..n/2-1) or LOW (n/2..n-1) half of vA and vB: vD = {a[k],b[k],a[k+1],
+@@ -3383,11 +3428,7 @@ class PPULifter:
+             va = int(ops[1][1:])
+             vb = int(ops[2][1:])
+             vc = int(ops[3][1:])
+-            return (f"{{ uint64_t* d=(uint64_t*)&ctx->vr[{vd}]; "
+-                    f"uint64_t* a=(uint64_t*)&ctx->vr[{va}]; "
+-                    f"uint64_t* b=(uint64_t*)&ctx->vr[{vb}]; "
+-                    f"uint64_t* c=(uint64_t*)&ctx->vr[{vc}]; "
+-                    f"d[0]=(a[0]&~c[0])|(b[0]&c[0]); d[1]=(a[1]&~c[1])|(b[1]&c[1]); }}")
++            return f"PPU_VSEL({vd}, {va}, {vb}, {vc})"
+ 
+         # VMX compare (vcmpequw, vcmpeqfp, vcmpgefp, vcmpgtfp)
+         # Float compares and vcmpequw. The dot forms set CR6 (8 = all lanes
+@@ -3420,9 +3461,7 @@ class PPULifter:
+             va = int(ops[1][1:])
+             vb = int(ops[2][1:])
+             sh = int(ops[3])  # numeric shift count (disasm emits plain number)
+-            return (f"{{ uint8_t tmp[32]; "
+-                    f"memcpy(tmp, &ctx->vr[{va}], 16); memcpy(tmp+16, &ctx->vr[{vb}], 16); "
+-                    f"memcpy(&ctx->vr[{vd}], tmp + {sh}, 16); }}")
++            return f"PPU_VSLDOI({vd}, {va}, {vb}, {sh})"
+ 
+         # VMX integer multiply-accumulate
+         # ---- halfword/word ops with big-endian lane semantics ----
+@@ -3547,11 +3586,8 @@ class PPULifter:
+ 
+         if mn == "vand":
+             # Bitwise, so element order does not matter -- no swap needed.
+-            ty, cnt, op = vmx_int_binop[mn]
+             vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+-            return (f"{{ {ty}* d=({ty}*)&ctx->vr[{vd}]; {ty}* a=({ty}*)&ctx->vr[{va}]; "
+-                    f"{ty}* b=({ty}*)&ctx->vr[{vb}]; "
+-                    f"for(int i=0;i<{cnt};i++) d[i]=a[i]{op}b[i]; }}")
++            return f"PPU_VAND({vd}, {va}, {vb})"
+ 
+         if mn in ("vaddubm", "vadduhm", "vadduwm", "vsububm", "vsubuhm", "vsubuwm"):
+             # ARITHMETIC, unlike the bitwise ops above, cares about byte order:
+@@ -3573,17 +3609,11 @@ class PPULifter:
+ 
+         if mn == "vandc":
+             vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+-            return (f"{{ uint64_t* d=(uint64_t*)&ctx->vr[{vd}]; "
+-                    f"uint64_t* a=(uint64_t*)&ctx->vr[{va}]; "
+-                    f"uint64_t* b=(uint64_t*)&ctx->vr[{vb}]; "
+-                    f"d[0]=a[0]&~b[0]; d[1]=a[1]&~b[1]; }}")
++            return f"PPU_VANDC({vd}, {va}, {vb})"
+ 
+         if mn == "vnor":
+             vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+-            return (f"{{ uint64_t* d=(uint64_t*)&ctx->vr[{vd}]; "
+-                    f"uint64_t* a=(uint64_t*)&ctx->vr[{va}]; "
+-                    f"uint64_t* b=(uint64_t*)&ctx->vr[{vb}]; "
+-                    f"d[0]=~(a[0]|b[0]); d[1]=~(a[1]|b[1]); }}")
++            return f"PPU_VNOR({vd}, {va}, {vb})"
+ 
+         # Integer min/max
+         for prefix in ("vmax", "vmin"):

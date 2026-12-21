@@ -1,0 +1,3 @@
+# Weft's hand-written extension sources (the lift is generated and added by PORT_LIFT_DIR).
+register_types.cpp
+weft_lift.cpp

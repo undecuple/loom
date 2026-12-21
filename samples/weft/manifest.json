@@ -1,0 +1,25 @@
+{
+ "title": "Weft (Loom sample)",
+ "files": [
+  {
+   "path": "PS3_GAME/PARAM.SFO",
+   "size": 160,
+   "sha256": "4f9ef5445f0fe62586ba96e1e2e1744b1365e4fb59837f09f7a926d07dcfba45"
+  },
+  {
+   "path": "PS3_GAME/USRDIR/EBOOT.ELF",
+   "size": 12324,
+   "sha256": "cfb3125a690aa1fdd14eb6ccf72411b3466e19f8156aa8341d8292a4989b3a19"
+  },
+  {
+   "path": "PS3_GAME/USRDIR/data.psarc",
+   "size": 5059,
+   "sha256": "8346c3209856c361a0e636e326d3c4e6a9b829edbc8206db42008ac3dc5a27d7"
+  }
+ ],
+ "identity": {
+  "path": "PS3_GAME/PARAM.SFO",
+  "TITLE_ID": "LOOM00001",
+  "APP_VER": "01.00"
+ }
+}

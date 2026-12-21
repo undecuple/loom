@@ -1,0 +1,23 @@
+The runtime's frameless host setjmp/longjmp on MinGW x64 no longer go through the C runtime. On Windows with Control
+Flow Guard, ucrtbase's longjmp validates the jump buffer and fast-fails when its frame is 0, which the runtime's
+frameless jumps write on purpose (no unwind over lifted frames). A small header provides naked ms_abi functions that
+save and restore the Win64 callee-saved state with no validation and no unwind; ppu_setjmp.h uses them on MinGW x64
+only, and other hosts are unchanged.
+
+diff --git a/runtime/ppu/ppu_setjmp.h b/runtime/ppu/ppu_setjmp.h
+index f4b882a..9257e1d 100644
+--- a/runtime/ppu/ppu_setjmp.h
++++ b/runtime/ppu/ppu_setjmp.h
+@@ -23,8 +23,10 @@
+ #include <stdint.h>
+ 
+ #if defined(_WIN64) && defined(__MINGW64__)
+-#  define PPU_SJ_HOST_SETJMP(b)    _setjmp((b), NULL)
+-#  define PPU_SJ_HOST_LONGJMP(b, v) longjmp((b), (v))
++/* sibling-port patch 7066: the frameless jump without the CRT (its longjmp refuses Frame == 0 under CFG on Windows). */
++#  include "../platform/host_jmp_win64.h"
++#  define PPU_SJ_HOST_SETJMP(b)    rc_host_setjmp(b)
++#  define PPU_SJ_HOST_LONGJMP(b, v) rc_host_longjmp((b), (v))
+ #elif defined(_WIN32)
+ #  define PPU_SJ_HOST_SETJMP(b)    setjmp(b)
+ #  define PPU_SJ_HOST_LONGJMP(b, v) longjmp((b), (v))

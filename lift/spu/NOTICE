@@ -1,0 +1,40 @@
+lift/spu: the SPU lifter
+
+The files in ps3recomp/ are ps3recomp (MIT; see ps3recomp/LICENSE), commit ae92407bb1d899e3d32143e360fe6e6d4d8fa1b5,
+carried with the patch series in patches/. Most patches were written in the KZ3 port (README.md, Origin audit). Some
+hold work from upstream pull requests or written after other MIT-licensed work, credited here:
+
+- Patches 1118, 1120 and 1124 carry upstream ps3recomp pull requests #445, #434 and #481 (the last adapted), by
+  tekulvw (https://github.com/sp00nznet/ps3recomp/pull/445, /pull/434, /pull/481).
+  MIT, Copyright (c) 2026 Ned Heller / sp00nznet and contributors.
+- Patches 1071 and 1134 use the exact float lane code of upstream ps3recomp pull request #287 ("spu: hardware-exact
+  float semantics") by NoahBPeterson (https://github.com/sp00nznet/ps3recomp/pull/287), on the exponent-255 lanes.
+  MIT, Copyright (c) 2026 Ned Heller / sp00nznet and contributors.
+- Patch 1162 (SSE bodies for absdb and avgb) is written after Project Vekta patch 1002
+  (https://github.com/gustavomorinaga/project-vekta).
+  MIT, Copyright (c) 2026 Gustavo Morinaga and the Project Vekta contributors.
+
+Patch 1110 (a last check for the reservation-lost event before a reservation is replaced or dropped) was written
+in the KZ3 port; RPCS3 pull request #5435 (https://github.com/RPCS3/rpcs3/pull/5435), which orders its GETLLAR the
+same way, was read as a reference only. No RPCS3 code is used.
+
+The frsqest table in runtime/spu/spu_helpers.h (spu_frsqest_fraction_lut[64]) holds the 64 values of the SPU's
+reciprocal square root estimate table, and its frest table (spu_frest_fraction_lut[32]) the 32 values of the SPU's
+reciprocal estimate table, that RPCS3 (https://github.com/RPCS3/rpcs3) measured on hardware. They are values only, as
+upstream carries them; no RPCS3 code is used (RPCS3's code is GPL-2.0).
+
+The MIT permission notice of each of the works above:
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+  documentation files (the "Software"), to deal in the Software without restriction, including without limitation
+  the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and
+  to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or substantial portions of
+  the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+  THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  IN THE SOFTWARE.

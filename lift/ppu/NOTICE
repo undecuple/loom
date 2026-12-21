@@ -1,0 +1,31 @@
+lift/ppu: the PPU lifter
+
+The files in ps3recomp/ are ps3recomp (MIT; see ps3recomp/LICENSE), commit ae92407bb1d899e3d32143e360fe6e6d4d8fa1b5,
+carried with the patch series in patches/. Most patches were written in the KZ3 port (README.md, Origin audit). Four
+patches hold hunks written after other MIT-licensed work, credited here:
+
+- Patch 1091 (the page-byte gate for inline guest loads in ppu_lifter.py) follows soyjxck/ps3recomp
+  (https://github.com/soyjxck/ps3recomp), a ps3recomp fork (the Drakengard 3 port).
+  MIT, Copyright (c) 2026 Ned Heller / sp00nznet.
+- Patch 1111 (coherent raw stores: the reservation test and dcbz/stvlx/stvrx through ppu_st_coh in ppu_lifter.py) is
+  adapted from pull request #38 of JonathanDC64/ps3recomp (https://github.com/JonathanDC64/ps3recomp), a ps3recomp
+  fork (the Demon's Souls port). MIT, Copyright (c) 2026 Ned Heller / sp00nznet.
+- Patch 1163 (floating-point helpers test for NaN first) is written after Project Vekta patch 3008, and patch 1165
+  (the __restrict context switch) after Project Vekta patch 3030 (https://github.com/gustavomorinaga/project-vekta).
+  MIT, Copyright (c) 2026 Gustavo Morinaga and the Project Vekta contributors.
+
+The MIT permission notice of each of the works above:
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+  documentation files (the "Software"), to deal in the Software without restriction, including without limitation
+  the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and
+  to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or substantial portions of
+  the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+  THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  IN THE SOFTWARE.

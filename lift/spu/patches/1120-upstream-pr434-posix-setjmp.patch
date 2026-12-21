@@ -1,0 +1,31 @@
+Carries the part of upstream pull request #434 the series lacked: POSIX hosts use _setjmp/_longjmp for the SPU halt,
+stack-reset, resume and interrupt jumps (no signal-mask save per jump). SPU_SETJMP gains the POSIX branch and
+SPU_LONGJMP is new; Windows keeps the frameless _setjmp(buf, NULL) of patch 1099. The rest of the pull request is
+already in the series in another form.
+
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+index 633e9c5f..7e17fa26 100644
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -43,10 +43,20 @@
+  * round 73: the K2 audio policy module stalled at its first halt longjmp). The SPU runtime's halt and stack-reset
+  * jumps run no unwind handlers, so they use the frameless form (_setjmp(buf, NULL): longjmp only restores the
+  * saved registers). */
++/* Upstream PR #434 (KZ3 patch 1120): setjmp/longjmp also save and restore the signal mask on POSIX: one
++ * sigprocmask system call per halt, stack reset or task resume. These frames never cross a signal handler, so the
++ * mask is the same at both ends: POSIX hosts use _setjmp/_longjmp. Windows keeps the forms above (patch 1099). */
+ #if SPU_SYSV_ABI && defined(_WIN64) && defined(__MINGW64__)
+ #  define SPU_SETJMP(b) _setjmp((b), NULL)
+-#else
++#elif defined(_WIN32)
+ #  define SPU_SETJMP(b) setjmp(b)
++#else
++#  define SPU_SETJMP(b) _setjmp(b)
++#endif
++#if defined(_WIN32)
++#  define SPU_LONGJMP(b, v) longjmp((b), (v))
++#else
++#  define SPU_LONGJMP(b, v) _longjmp((b), (v))
+ #endif
+ 
+ #ifdef __cplusplus

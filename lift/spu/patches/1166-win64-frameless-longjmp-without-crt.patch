@@ -1,0 +1,32 @@
+The runtime's frameless host setjmp/longjmp on MinGW x64 no longer go through the C runtime. On Windows with Control
+Flow Guard, ucrtbase's longjmp validates the jump buffer and fast-fails when its frame is 0, which the runtime's
+frameless jumps write on purpose (no unwind over lifted frames). spu_context.h's SPU_SETJMP and SPU_LONGJMP use naked
+ms_abi functions that save and restore the Win64 callee-saved state with no validation and no unwind, on MinGW x64
+only; other hosts are unchanged.
+
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -46,16 +46,17 @@
+ /* Upstream PR #434 (KZ3 patch 1120): setjmp/longjmp also save and restore the signal mask on POSIX: one
+  * sigprocmask system call per halt, stack reset or task resume. These frames never cross a signal handler, so the
+  * mask is the same at both ends: POSIX hosts use _setjmp/_longjmp. Windows keeps the forms above (patch 1099). */
+-#if SPU_SYSV_ABI && defined(_WIN64) && defined(__MINGW64__)
+-#  define SPU_SETJMP(b) _setjmp((b), NULL)
++/* sibling-port patch 7066: on MinGW x64 the frameless jump runs without the CRT (host_jmp_win64.h): the UCRT's longjmp ends
++ * the process when Frame == 0 and Control Flow Guard is active (Windows, not Wine). Both ends use the pair. */
++#if defined(_WIN64) && defined(__MINGW64__) && defined(__x86_64__)
++#  include "../platform/host_jmp_win64.h"
++#  define SPU_SETJMP(b) rc_host_setjmp(b)
++#  define SPU_LONGJMP(b, v) rc_host_longjmp((b), (v))
+ #elif defined(_WIN32)
+ #  define SPU_SETJMP(b) setjmp(b)
+-#else
+-#  define SPU_SETJMP(b) _setjmp(b)
+-#endif
+-#if defined(_WIN32)
+ #  define SPU_LONGJMP(b, v) longjmp((b), (v))
+ #else
++#  define SPU_SETJMP(b) _setjmp(b)
+ #  define SPU_LONGJMP(b, v) _longjmp((b), (v))
+ #endif
+ 

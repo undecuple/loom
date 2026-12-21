@@ -1,0 +1,148 @@
+# Lifted code as one library inside the port's GDExtension (included by CMakeLists.txt when PORT_LIFT_DIR is set).
+#
+# A route B lift is tens of thousands of functions in large chunk files (ppu_recomp_NNN.cpp plus
+# ppu_recomp_table.cpp and the shared ppu_recomp.h), generated on the player's machine and never committed. The
+# chunks are matched by PORT_LIFT_PATTERN inside PORT_LIFT_DIR (they are generated, so they are not in the
+# hand-written allow-list) and built as an OBJECT or STATIC library that the extension links.
+#
+#   PORT_LIFT_KIND     OBJECT (default: objects go straight into the shared library) or STATIC
+#   PORT_LIFT_UNITY    0 (default) or a batch size: compile that many chunks per translation unit
+#   PORT_LIFT_JOBS     parallel chunk compiles (Ninja job pool); 0 (default) sizes it from free memory,
+#                      or from the cgroup's memory limit when that is lower (containers, systemd scopes)
+#   PORT_LIFT_JOB_MB   memory one chunk compile may take, for that sizing (default 1024; ESTIMATE from a
+#                      frozen port: about 750 MB peak per job)
+#   PORT_LIFT_FLAGS    compile options for the chunks (default -O2)
+# The library is "${PORT_NAME}_lift", so a build can compile it on its own (localbuild/gdext/measure.py times the
+# compile and the link separately).
+
+set(PORT_LIFT_PATTERN "ppu_recomp_*.cpp" CACHE STRING "chunk files inside PORT_LIFT_DIR")
+# The lifter's runtime headers, which every lifted chunk includes (ppu_vmx.h; ppu_setjmp.h where used). They come from
+# this Loom checkout at its pin (lift/ppu/ps3recomp/runtime/ppu), not from the lift, so a lift folder holds only the
+# lifter's output. A port with its own lifter may point this elsewhere; the remote build kit doesn't let it.
+set(PORT_LIFT_RUNTIME_DIR "${CMAKE_CURRENT_LIST_DIR}/../../lift/ppu/ps3recomp/runtime/ppu" CACHE PATH
+    "the lifter's runtime headers (ppu_vmx.h, ppu_setjmp.h); default: this Loom checkout's")
+set(PORT_LIFT_KIND "OBJECT" CACHE STRING "OBJECT or STATIC")
+set(PORT_LIFT_UNITY "0" CACHE STRING "unity batch size; 0 is off")
+set(PORT_LIFT_JOBS "0" CACHE STRING "parallel chunk compiles; 0 sizes it from free memory")
+set(PORT_LIFT_JOB_MB "1024" CACHE STRING "memory per chunk compile, for sizing PORT_LIFT_JOBS")
+set(PORT_LIFT_FLAGS "-O2" CACHE STRING "compile options for the chunks")
+
+# Memory left to this process's cgroup (a container's or a systemd scope's limit), the smallest along its path;
+# empty when there is no limit. CMake's AVAILABLE_PHYSICAL_MEMORY sees the whole machine, not the limit.
+function(port_cgroup_free_mb out)
+  set(best "")
+  if(EXISTS "/proc/self/cgroup")
+    file(STRINGS "/proc/self/cgroup" lines REGEX "^0::")
+    if(lines)
+      list(GET lines 0 line)
+      string(REGEX REPLACE "^0::" "" path "${line}")
+      while(TRUE)
+        if(path STREQUAL "/")
+          set(dir "/sys/fs/cgroup")
+        else()
+          set(dir "/sys/fs/cgroup${path}")
+        endif()
+        if(EXISTS "${dir}/memory.max" AND EXISTS "${dir}/memory.current")
+          file(READ "${dir}/memory.max" limit)
+          file(READ "${dir}/memory.current" used)
+          string(STRIP "${limit}" limit)
+          string(STRIP "${used}" used)
+          if(limit MATCHES "^[0-9]+$" AND used MATCHES "^[0-9]+$")
+            math(EXPR left "(${limit} - ${used}) / 1048576")
+            if(best STREQUAL "" OR left LESS best)
+              set(best ${left})
+            endif()
+          endif()
+        endif()
+        if(path STREQUAL "/" OR path STREQUAL "")
+          break()
+        endif()
+        get_filename_component(path "${path}" DIRECTORY)
+      endwhile()
+    endif()
+  endif()
+  set(${out} "${best}" PARENT_SCOPE)
+endfunction()
+
+function(port_add_lift extension)
+  if(NOT IS_DIRECTORY "${PORT_LIFT_DIR}")
+    message(FATAL_ERROR "gdext: PORT_LIFT_DIR ${PORT_LIFT_DIR} is not a folder")
+  endif()
+  if(NOT PORT_LIFT_KIND MATCHES "^(OBJECT|STATIC)$")
+    message(FATAL_ERROR "gdext: PORT_LIFT_KIND must be OBJECT or STATIC")
+  endif()
+  foreach(number PORT_LIFT_UNITY PORT_LIFT_JOBS PORT_LIFT_JOB_MB)
+    if(NOT "${${number}}" MATCHES "^[0-9]+$")
+      message(FATAL_ERROR "gdext: ${number} must be a whole number")
+    endif()
+  endforeach()
+  file(GLOB chunks LIST_DIRECTORIES false "${PORT_LIFT_DIR}/${PORT_LIFT_PATTERN}")
+  list(SORT chunks)
+  list(LENGTH chunks count)
+  if(count EQUAL 0)
+    message(FATAL_ERROR "gdext: no ${PORT_LIFT_PATTERN} in ${PORT_LIFT_DIR}")
+  endif()
+
+  set(jobs "${PORT_LIFT_JOBS}")
+  if(jobs EQUAL 0)
+    cmake_host_system_information(RESULT free_mb QUERY AVAILABLE_PHYSICAL_MEMORY)
+    cmake_host_system_information(RESULT cores QUERY NUMBER_OF_LOGICAL_CORES)
+    port_cgroup_free_mb(cgroup_mb)
+    if(NOT cgroup_mb STREQUAL "" AND cgroup_mb LESS free_mb)
+      set(free_mb ${cgroup_mb})
+      message(STATUS "gdext: lift: ${cgroup_mb} MB left under this cgroup's memory limit")
+    endif()
+    math(EXPR jobs "${free_mb} / ${PORT_LIFT_JOB_MB}")
+    if(jobs GREATER cores)
+      set(jobs ${cores})
+    endif()
+    if(jobs LESS 1)
+      set(jobs 1)
+    endif()
+  endif()
+
+  set(lift "${PORT_NAME}_lift")
+  add_library(${lift} ${PORT_LIFT_KIND} ${chunks})
+  target_include_directories(${lift} PUBLIC "${PORT_LIFT_DIR}")
+  get_filename_component(lift_runtime "${PORT_LIFT_RUNTIME_DIR}" ABSOLUTE)
+  foreach(header ppu_vmx.h ppu_setjmp.h)
+    if(NOT EXISTS "${lift_runtime}/${header}")
+      message(FATAL_ERROR "gdext: PORT_LIFT_RUNTIME_DIR ${lift_runtime} has no ${header} (the lifter's runtime headers)")
+    endif()
+  endforeach()
+  # Mapped like the other folders, so the library records "lift-runtime/...", never this checkout's path.
+  if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    set(runtime_map "/clang:-ffile-prefix-map=${lift_runtime}=lift-runtime")
+  else()
+    set(runtime_map "-ffile-prefix-map=${lift_runtime}=lift-runtime")
+  endif()
+  target_include_directories(${lift} PUBLIC "${lift_runtime}")
+  target_compile_options(${lift} PRIVATE "${runtime_map}")
+  target_include_directories(${extension} PRIVATE "${lift_runtime}")
+  target_compile_options(${extension} PRIVATE "${runtime_map}")
+  separate_arguments(lift_flags UNIX_COMMAND "${PORT_LIFT_FLAGS}")
+  target_compile_options(${lift} PRIVATE ${lift_flags})
+  set_target_properties(${lift} PROPERTIES
+    CXX_STANDARD 17 POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+  if(PORT_LIFT_UNITY GREATER 0)
+    set_target_properties(${lift} PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE ${PORT_LIFT_UNITY})
+  endif()
+  # Job pools bound the chunk compiles with the Ninja generator; with Make, -j does it.
+  set_property(GLOBAL APPEND PROPERTY JOB_POOLS port_lift_pool=${jobs})
+  set_target_properties(${lift} PROPERTIES JOB_POOL_COMPILE port_lift_pool)
+  if(NOT CMAKE_GENERATOR MATCHES "Ninja")
+    message(STATUS "gdext: not Ninja; PORT_LIFT_JOBS applies only through your -j")
+  endif()
+
+  if(PORT_LIFT_KIND STREQUAL "OBJECT")
+    target_sources(${extension} PRIVATE $<TARGET_OBJECTS:${lift}>)
+    target_include_directories(${extension} PRIVATE "${PORT_LIFT_DIR}")
+  else()
+    target_link_libraries(${extension} PRIVATE ${lift})
+  endif()
+  set(unity_text "off")
+  if(PORT_LIFT_UNITY GREATER 0)
+    set(unity_text "batches of ${PORT_LIFT_UNITY}")
+  endif()
+  message(STATUS "gdext: lift: ${count} chunk files as a ${PORT_LIFT_KIND} library, unity ${unity_text}, ${jobs} jobs")
+endfunction()

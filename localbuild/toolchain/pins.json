@@ -1,0 +1,341 @@
+{
+ "format": "loom-toolchain/1",
+ "about": "Pinned downloads for building Loom ports without Nix. The same versions as nix/flake.nix (Godot 4.7.2, clang 21, godot-cpp at the same commit; CMake and Ninja as in its shell); a test keeps them in step. Hash sources: Godot = the release's SHA512-SUMS.txt; CMake = the release's SHA-256.txt; LLVM and Ninja = the SHA-256 digests GitHub records for the release assets; godot-cpp = the SHA-256 of GitHub's source archive of the pinned commit, taken on 2026-12-20. Blender (optional, for ports that run Spindle headless) is Spindle's tested 5.2.2 LTS, hashed from blender.org's blender-5.2.2.sha256; blender.org publishes no Linux ARM64 build.",
+ "godot_version": "4.7.2",
+ "clang_major": "21",
+ "godot_cpp_commit": "7d69bf214ce5f4bd2a75ce9047f606bdd536e679",
+ "platforms": {
+  "linux-x86_64": {
+   "cc": "clang",
+   "cxx": "clang++",
+   "components": [
+    {
+     "name": "godot",
+     "version": "4.7.2",
+     "url": "https://github.com/godotengine/godot/releases/download/4.7.2-stable/Godot_v4.7.2-stable_linux.x86_64.zip",
+     "sha512": "9aa00f7a605200940bce3027a567b782f49bd8e940dd06ae9e987bd65aee1b1467edd56ed84fcdcbdd44354bf613bdbb4e5d2913e925850368e150c59ed54c65",
+     "archive": "zip",
+     "dest": "godot",
+     "bin": {
+      "godot": "Godot_v4.7.2-stable_linux.x86_64"
+     },
+     "license": "MIT"
+    },
+    {
+     "name": "llvm",
+     "version": "21.1.8",
+     "url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/LLVM-21.1.8-Linux-X64.tar.xz",
+     "sha256": "b3b7f2801d15d50736acea3c73982994d025b01c2f035b91ae3b49d1b575732b",
+     "archive": "tar",
+     "strip_top": true,
+     "dest": "llvm",
+     "bin": {
+      "clang": "bin/clang",
+      "clang++": "bin/clang++",
+      "ld.lld": "bin/ld.lld",
+      "llvm-ar": "bin/llvm-ar",
+      "llvm-nm": "bin/llvm-nm",
+      "nm": "bin/llvm-nm"
+     },
+     "license": "Apache-2.0 WITH LLVM-exception"
+    },
+    {
+     "name": "cmake",
+     "version": "4.4.3",
+     "url": "https://github.com/Kitware/CMake/releases/download/v4.4.3/cmake-4.4.3-linux-x86_64.tar.gz",
+     "sha256": "d6c83076c575bc00b823522ac974bda66d0af05d6ddc30e739c12385cf32c6cc",
+     "archive": "tar",
+     "strip_top": true,
+     "dest": "cmake",
+     "bin": {
+      "cmake": "bin/cmake"
+     },
+     "license": "BSD-3-Clause"
+    },
+    {
+     "name": "ninja",
+     "version": "1.13.2",
+     "url": "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-linux.zip",
+     "sha256": "5749cbc4e668273514150a80e387a957f933c6ed3f5f11e03fb30955e2bbead6",
+     "archive": "zip",
+     "dest": "ninja",
+     "bin": {
+      "ninja": "ninja"
+     },
+     "license": "Apache-2.0"
+    },
+    {
+     "name": "godot-cpp",
+     "version": "7d69bf214ce5f4bd2a75ce9047f606bdd536e679",
+     "url": "https://github.com/godotengine/godot-cpp/archive/7d69bf214ce5f4bd2a75ce9047f606bdd536e679.tar.gz",
+     "sha256": "a342b531be78c49af85cbec33103c908821fb12bfff940e80bb4ea1cd57579a0",
+     "archive": "tar",
+     "strip_top": true,
+     "dest": "godot-cpp",
+     "bin": {},
+     "license": "MIT"
+    },
+    {
+     "name": "blender",
+     "version": "5.2.2",
+     "url": "https://download.blender.org/release/Blender5.2/blender-5.2.2-linux-x64.tar.xz",
+     "sha256": "84098912789dc450e95697c4184fb8a90acbe5111c2ba4aede3fecb57806a168",
+     "archive": "tar",
+     "dest": "blender",
+     "bin": {
+      "blender": "blender"
+     },
+     "license": "GPL-3.0-or-later",
+     "optional": true,
+     "strip_top": true
+    }
+   ]
+  },
+  "linux-arm64": {
+   "cc": "clang",
+   "cxx": "clang++",
+   "components": [
+    {
+     "name": "godot",
+     "version": "4.7.2",
+     "url": "https://github.com/godotengine/godot/releases/download/4.7.2-stable/Godot_v4.7.2-stable_linux.arm64.zip",
+     "sha512": "dd59918da086bd49bde2f5450b5e567ff8650cbde9abbd7b8f4ca1197ff8c609baa38834666d032deafb47099078d7822279e2a0e06e5665745468f26533e7e2",
+     "archive": "zip",
+     "dest": "godot",
+     "bin": {
+      "godot": "Godot_v4.7.2-stable_linux.arm64"
+     },
+     "license": "MIT"
+    },
+    {
+     "name": "llvm",
+     "version": "21.1.8",
+     "url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/LLVM-21.1.8-Linux-ARM64.tar.xz",
+     "sha256": "65ce0b329514e5643407db2d02a5bd34bf33d159055dafa82825c8385bd01993",
+     "archive": "tar",
+     "strip_top": true,
+     "dest": "llvm",
+     "bin": {
+      "clang": "bin/clang",
+      "clang++": "bin/clang++",
+      "ld.lld": "bin/ld.lld",
+      "llvm-ar": "bin/llvm-ar",
+      "llvm-nm": "bin/llvm-nm",
+      "nm": "bin/llvm-nm"
+     },
+     "license": "Apache-2.0 WITH LLVM-exception"
+    },
+    {
+     "name": "cmake",
+     "version": "4.4.3",
+     "url": "https://github.com/Kitware/CMake/releases/download/v4.4.3/cmake-4.4.3-linux-aarch64.tar.gz",
+     "sha256": "2efc974dbd63b4444c0e8494b92f2e80c2d7e635b4b80eac2916985ddd8f72a6",
+     "archive": "tar",
+     "strip_top": true,
+     "dest": "cmake",
+     "bin": {
+      "cmake": "bin/cmake"
+     },
+     "license": "BSD-3-Clause"
+    },
+    {
+     "name": "ninja",
+     "version": "1.13.2",
+     "url": "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-linux-aarch64.zip",
+     "sha256": "fd2cacc8050a7f12a16a2e48f9e06fca5c14fc4c2bee2babb67b58be17a607fc",
+     "archive": "zip",
+     "dest": "ninja",
+     "bin": {
+      "ninja": "ninja"
+     },
+     "license": "Apache-2.0"
+    },
+    {
+     "name": "godot-cpp",
+     "version": "7d69bf214ce5f4bd2a75ce9047f606bdd536e679",
+     "url": "https://github.com/godotengine/godot-cpp/archive/7d69bf214ce5f4bd2a75ce9047f606bdd536e679.tar.gz",
+     "sha256": "a342b531be78c49af85cbec33103c908821fb12bfff940e80bb4ea1cd57579a0",
+     "archive": "tar",
+     "strip_top": true,
+     "dest": "godot-cpp",
+     "bin": {},
+     "license": "MIT"
+    }
+   ]
+  },
+  "windows-x86_64": {
+   "cc": "clang-cl",
+   "cxx": "clang-cl",
+   "needs": "the MSVC C++ libraries and the Windows SDK (Visual Studio Build Tools, free); run from a Developer prompt or after vcvars64.bat",
+   "components": [
+    {
+     "name": "godot",
+     "version": "4.7.2",
+     "url": "https://github.com/godotengine/godot/releases/download/4.7.2-stable/Godot_v4.7.2-stable_win64.exe.zip",
+     "sha512": "83decd58fdf67b9d657958a1ae6bf1929c20785315a81effe245874cdc57acb709bf868e00778a96984338c1b29dafdb453c6847747694621c6ecf5da2259993",
+     "archive": "zip",
+     "dest": "godot",
+     "bin": {
+      "godot": "Godot_v4.7.2-stable_win64_console.exe"
+     },
+     "license": "MIT"
+    },
+    {
+     "name": "llvm",
+     "version": "21.1.8",
+     "url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/clang%2Bllvm-21.1.8-x86_64-pc-windows-msvc.tar.xz",
+     "sha256": "749d22f565fcd5718dbed06512572d0e5353b502c03fe1f7f17ee8b8aca21a47",
+     "archive": "tar",
+     "strip_top": true,
+     "dest": "llvm",
+     "bin": {
+      "clang-cl": "bin/clang-cl.exe",
+      "clang": "bin/clang.exe",
+      "clang++": "bin/clang++.exe",
+      "lld-link": "bin/lld-link.exe",
+      "llvm-ar": "bin/llvm-ar.exe",
+      "llvm-nm": "bin/llvm-nm.exe"
+     },
+     "license": "Apache-2.0 WITH LLVM-exception"
+    },
+    {
+     "name": "cmake",
+     "version": "4.4.3",
+     "url": "https://github.com/Kitware/CMake/releases/download/v4.4.3/cmake-4.4.3-windows-x86_64.zip",
+     "sha256": "4d52ebab7193a698651639ed80d8d04fd903358843572cf44c7fd234cb7c26ab",
+     "archive": "zip",
+     "strip_top": true,
+     "dest": "cmake",
+     "bin": {
+      "cmake": "bin/cmake.exe"
+     },
+     "license": "BSD-3-Clause"
+    },
+    {
+     "name": "ninja",
+     "version": "1.13.2",
+     "url": "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip",
+     "sha256": "07fc8261b42b20e71d1720b39068c2e14ffcee6396b76fb7a795fb460b78dc65",
+     "archive": "zip",
+     "dest": "ninja",
+     "bin": {
+      "ninja": "ninja.exe"
+     },
+     "license": "Apache-2.0"
+    },
+    {
+     "name": "godot-cpp",
+     "version": "7d69bf214ce5f4bd2a75ce9047f606bdd536e679",
+     "url": "https://github.com/godotengine/godot-cpp/archive/7d69bf214ce5f4bd2a75ce9047f606bdd536e679.tar.gz",
+     "sha256": "a342b531be78c49af85cbec33103c908821fb12bfff940e80bb4ea1cd57579a0",
+     "archive": "tar",
+     "strip_top": true,
+     "dest": "godot-cpp",
+     "bin": {},
+     "license": "MIT"
+    },
+    {
+     "name": "blender",
+     "version": "5.2.2",
+     "url": "https://download.blender.org/release/Blender5.2/blender-5.2.2-windows-x64.zip",
+     "sha256": "3849d17a682cba006075aaa3f3597ecb5c9c30ec31035b2e092c53e40679b535",
+     "archive": "zip",
+     "dest": "blender",
+     "bin": {
+      "blender": "blender.exe"
+     },
+     "license": "GPL-3.0-or-later",
+     "optional": true,
+     "strip_top": true
+    }
+   ]
+  },
+  "macos-arm64": {
+   "cc": "clang",
+   "cxx": "clang++",
+   "needs": "the macOS SDK from the Xcode Command Line Tools (xcode-select --install)",
+   "components": [
+    {
+     "name": "godot",
+     "version": "4.7.2",
+     "url": "https://github.com/godotengine/godot/releases/download/4.7.2-stable/Godot_v4.7.2-stable_macos.universal.zip",
+     "sha512": "38aa16e5bba2083941fc5b3e54be0089bd4cc35e32415f5b9fd9a8a6a7b9818255d44532ea8ef94b5aef56c4b407c2d634fa4f657e4ebe681ebbf59b7bac69ca",
+     "archive": "zip",
+     "dest": "godot",
+     "bin": {
+      "godot": "Godot.app/Contents/MacOS/Godot"
+     },
+     "license": "MIT"
+    },
+    {
+     "name": "llvm",
+     "version": "21.1.8",
+     "url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/LLVM-21.1.8-macOS-ARM64.tar.xz",
+     "sha256": "b95bdd32a33a81ee4d40363aaeb26728a26783fcef26a4d80f65457433ea4669",
+     "archive": "tar",
+     "strip_top": true,
+     "dest": "llvm",
+     "bin": {
+      "clang": "bin/clang",
+      "clang++": "bin/clang++",
+      "ld.lld": "bin/ld.lld",
+      "llvm-ar": "bin/llvm-ar",
+      "llvm-nm": "bin/llvm-nm",
+      "nm": "bin/llvm-nm"
+     },
+     "license": "Apache-2.0 WITH LLVM-exception"
+    },
+    {
+     "name": "cmake",
+     "version": "4.4.3",
+     "url": "https://github.com/Kitware/CMake/releases/download/v4.4.3/cmake-4.4.3-macos-universal.tar.gz",
+     "sha256": "0c5d65251c14cc884bfa16bdbed3c263ce5bffe2e21c0d0d00962cb0610464fa",
+     "archive": "tar",
+     "strip_top": true,
+     "dest": "cmake",
+     "bin": {
+      "cmake": "CMake.app/Contents/bin/cmake"
+     },
+     "license": "BSD-3-Clause"
+    },
+    {
+     "name": "ninja",
+     "version": "1.13.2",
+     "url": "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-mac.zip",
+     "sha256": "c99048673aa765960a99cf10c6ddb9f1fad506099ff0a0e137ad8960a88f321b",
+     "archive": "zip",
+     "dest": "ninja",
+     "bin": {
+      "ninja": "ninja"
+     },
+     "license": "Apache-2.0"
+    },
+    {
+     "name": "godot-cpp",
+     "version": "7d69bf214ce5f4bd2a75ce9047f606bdd536e679",
+     "url": "https://github.com/godotengine/godot-cpp/archive/7d69bf214ce5f4bd2a75ce9047f606bdd536e679.tar.gz",
+     "sha256": "a342b531be78c49af85cbec33103c908821fb12bfff940e80bb4ea1cd57579a0",
+     "archive": "tar",
+     "strip_top": true,
+     "dest": "godot-cpp",
+     "bin": {},
+     "license": "MIT"
+    },
+    {
+     "name": "blender",
+     "version": "5.2.2",
+     "url": "https://download.blender.org/release/Blender5.2/blender-5.2.2-macos-arm64.dmg",
+     "sha256": "dc4125399b8bfefe283cc1624d6cfc7809d1cac20ace51072127eb371f31f210",
+     "archive": "dmg",
+     "dest": "blender",
+     "bin": {
+      "blender": "Blender.app/Contents/MacOS/Blender"
+     },
+     "license": "GPL-3.0-or-later",
+     "optional": true
+    }
+   ]
+  }
+ },
+ "blender_version": "5.2.2"
+}

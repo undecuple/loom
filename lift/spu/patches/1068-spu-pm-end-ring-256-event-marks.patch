@@ -1,0 +1,41 @@
+Diagnostics only, no behaviour change. The post-mortem record kept when a SPURS policy-module run ends anywhere but
+its normal exit (which strands the job it had claimed) now keeps 256 drain steps instead of 32, and marks the
+control-flow events that bypass the trampoline ring: an interrupt taken, an interrupt-return register restore, a
+restart dispatch, a drain resume at a lifted entry and the driver's restart entry, each with the host call depth.
+
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+index a38ae59b..81ae1a25 100644
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -338,7 +338,8 @@ typedef struct spu_context {
+     void   (*tramp_fn)(struct spu_context*);  /* pending cross-function transfer */
+     uint32_t pch_ring[8];                     /* last trampoline-hop PCs */
+     unsigned pch_n;
+-    uint32_t recent_pc[32];                   /* last drain steps ([pm-end]) */
++    uint32_t recent_pc[256];                  /* last drain steps ([pm-end]); KZ3 patch 1068: 256 (was 32), with
++                                                 event marks (kind << 28 | depth << 20 | pc, spu_recent_mark) */
+     unsigned recent_n;
+     void*    mfc_cache;                       /* this context's MFC engine */
+ 
+@@ -951,6 +952,12 @@ static inline int spu_stack_reset_needed(const spu_context* ctx)
+  * pm flow capture targets this context, or KZ3_SPU_FASTCG is below 1039 (then g_spu_launch_diag = 1 and
+  * g_spu_depth_max stays 0, so both inline tests fail without a flag of their own: no extra load per hook). */
+ void spu_task_launch_check_full(spu_context* ctx, void* fn); /* SPURS task-launch */
++/* KZ3 patch 1068: an event mark in the [pm-end] ring: kind 1 interrupt taken (pc = srr0), 2 iret register restore
++ * (pc = resume pc), 3 restart dispatch (longjmp to the driver), 4 drain resume at a lifted entry, 5 driver restart
++ * entry (case 2); bits 20-27 = host depth. */
++#define spu_recent_mark(ctx, kind, pcv) \
++    ((ctx)->recent_pc[(ctx)->recent_n++ & 255] = ((uint32_t)(kind) << 28) | (((uint32_t)(ctx)->host_depth & 0xFFu) << 20) | \
++                                                 ((uint32_t)(pcv) & 0x3FFFFu))
+ void spu_check_stack_reset(spu_context* ctx, void (*fn)(spu_context*));
+ void spu_launch_ls0_end(spu_context* ctx);
+ extern int g_spu_launch_diag;              /* 1: always the full hook (diagnostics or KZ3_SPU_FASTCG < 1039) */
+@@ -966,7 +973,7 @@ static inline __attribute__((always_inline)) void spu_task_launch_check(spu_cont
+         return;
+     }
+     const uint32_t pc = (uint32_t)ctx->pc & SPU_LS_MASK;
+-    ctx->recent_pc[ctx->recent_n++ & 31] = pc;
++    ctx->recent_pc[ctx->recent_n++ & 255] = pc;
+     if (__builtin_expect(g_spu_stack_reset_n != 0, 0) && ctx->host_depth && !ctx->policy_mode)
+         spu_check_stack_reset(ctx, (void (*)(spu_context*))fn);
+     /* same test as the full hook: a job branching to LS 0 (not on the first step) is complete */

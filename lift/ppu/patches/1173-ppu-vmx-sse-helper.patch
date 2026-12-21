@@ -1,0 +1,188 @@
+Four-lane vmaddfp, vnmsubfp, vsubfp and vcmpgtfp as one out-of-line helper per op, under a compile-time switch (off =
+the code of before). The scalar helpers were a byte gather, a per-lane loop and a byte scatter, kept out of line once
+per lifted translation unit; inlining a vector form at every site instead grew the code and was slower. With the
+switch on (x86-64, SSE4.1) the scalar definitions are kept under a _ref name and the header declares noinline versions
+that use pshufb byte swaps, per-lane non-Java-mode flushes, the double-rounding method of vmx_fmaf on four lanes (a
+rare lane falls back to fmaf alone), the existing NaN rules and cmpgtps with movemask for CR6. Lifted call sites stay
+plain calls with pointers to the vr slots. Bit-identity with the _ref code is tested over random, edge and rare-class
+vectors.
+
+diff --git a/runtime/ppu/ppu_vmx.h b/runtime/ppu/ppu_vmx.h
+index f164678..1cfc6b3 100644
+--- a/runtime/ppu/ppu_vmx.h
++++ b/runtime/ppu/ppu_vmx.h
+@@ -14,6 +14,12 @@
+  */
+ #ifndef PPU_VMX_H
+ #define PPU_VMX_H
++/* KZ3 patch 1173: four-lane always-inline vmaddfp / vnmsubfp / vsubfp / vcmpgtfp (end of file) when the lifted code
++ * is built with -DKZ3_VMX_SSE=1 (port/kz3 option KZ3_PPU_VMX_SSE, default ON). x86-64 GCC/clang with SSE4.1 only. */
++#if defined(KZ3_VMX_SSE) && KZ3_VMX_SSE && defined(__SSE4_1__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
++#include <immintrin.h>
++#define VMX_SSE_FP 1
++#endif
+ 
+ #include <stdint.h>
+ #include <string.h>
+@@ -254,6 +260,15 @@ VMX_INL void vmx_vsro(VMX_D, VMX_A, VMX_B) { VMX_ARGS_PREP; int n = (b[15] >> 3)
+  * floating point
+  * ==================================================================== */
+ 
++/* KZ3 patch 1173: under VMX_SSE_FP the scalar definitions below compile under a _ref name (the bit-identity
++ * reference, tools/smoke/test_ppu_vmx_sse.sh) and the end of the file defines the four-lane helpers. */
++#if defined(VMX_SSE_FP)
++#define vmx_vmaddfp  vmx_vmaddfp_ref
++#define vmx_vnmsubfp vmx_vnmsubfp_ref
++#define vmx_vsubfp   vmx_vsubfp_ref
++#define vmx_vcmpgtfp vmx_vcmpgtfp_ref
++#endif
++
+ #define VMX_FBIN(name, op, flush_in) \
+ VMX_INL void name(VMX_D, VMX_A, VMX_B, uint32_t vscr) { VMX_ARGS_PREP; \
+     for (int i = 0; i < 4; i++) { uint32_t x = vmx_w(a, i), y = vmx_w(b, i); \
+@@ -372,6 +387,145 @@ VMX_INL uint32_t vmx_vcmpbfp(VMX_D, VMX_A, VMX_B) { VMX_ARGS_PREP; int inb = 1;
+         uint32_t v = (!(x <= y) ? 0x80000000u : 0) | (!(x >= -y) ? 0x40000000u : 0);
+         inb &= v == 0; vmx_sw(r, i, v); } VMX_OUT; return (uint32_t)(inb << 1); }
+ 
++/* ---- KZ3 patch 1173 begin: four-lane vmaddfp / vnmsubfp / vsubfp / vcmpgtfp, ONE out-of-line copy per op (tools/smoke/test_ppu_vmx_sse.sh) ----
++ * Cause: the scalar helpers above are static inline, but each is a byte gather, four lanes of flush / compute / NaN
++ * fix and a byte scatter (vmaddfp / vnmsubfp also a double-rounding check and an fmaf call per lane), so GCC -O2 kept
++ * them out of line in the big lifted TUs (51 copies of vmx_vmaddfp in kz3.exe, patch 2236): vmx_vmaddfp was 6.0 % of
++ * the PPU main thread's samples, vnmsubfp 0.4, vsubfp 0.3, vcmpgtfp 0.1 (13-run profile, KZ3_PPU_ISA off).
++ * Change: the same instruction on all four lanes, as one noinline extern function per op. The lifted code keeps a
++ * plain call (pointers to the vr slots, so no vector register is live across it and the caller saves no xmm6-15);
++ * the definitions are compiled once, in port/kz3/ppu_vmx_helpers.cpp (KZ3_VMX_SSE_IMPL). An always_inline copy at
++ * every site (the first form of this patch) grew the lifted .text by 14 MB and lost 0.5 fps on the test machine.
++ *   - 16-byte load, pshufb to host word order; VSCR[NJ] flushes an input lane with exponent 0 to its sign (vmx_flush);
++ *   - vmaddfp without -mfma: vmx_fmaf's own method on four lanes (x*z exact in double, + y, one double rounding, then
++ *     to float); a lane whose double sum sits on a float rounding midpoint or outside [2^-126, 2^128) (zero,
++ *     subnormal, overflow, inf, NaN) is redone by fmaf for that lane only (vmx_sse_fix_lanes, cold, called from the
++ *     helper), exactly vmx_fmaf's slow path. With -mfma: vfmadd (= vmx_fmaf's fmaf). vnmsubfp = -fma(x, z, -y),
++ *     exactly the scalar's -vmx_fmaf(x, z, -y);
++ *   - vmaddfp / vnmsubfp: a NaN result becomes 0x7FC00000 (vmx_fix), then the NJ result flush;
++ *   - vsubfp: subps, then vmx_vnan2's precedence (A's NaN quieted, else B's, else a NaN result -> 0x7FC00000), then
++ *     the NJ flush; vcmpgtfp: cmpgtps (ordered: false on NaN, as C's >), no flush (as the scalar), CR6 from movemask.
++ * The _ref definitions above are the scalar code unchanged; KZ3_VMX_SSE unset compiles exactly the code of before.
++ * ASSUMPTION (as vmx_fmaf): MXCSR is round-to-nearest without FTZ/DAZ; both paths run on SSE, so any MXCSR state is
++ * the same for both, except that vmx_fmaf's slow lanes call fmaf. */
++#if defined(VMX_SSE_FP)
++#undef vmx_vmaddfp
++#undef vmx_vnmsubfp
++#undef vmx_vsubfp
++#undef vmx_vcmpgtfp
++#undef VMX_SSE_SLOW
++#define VMX_EXT __attribute__((noinline, nothrow))
++VMX_EXT void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr);
++VMX_EXT void vmx_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr);
++VMX_EXT void vmx_vsubfp(VMX_D, VMX_A, VMX_B, uint32_t vscr);
++VMX_EXT uint32_t vmx_vcmpgtfp(VMX_D, VMX_A, VMX_B);
++#if defined(KZ3_VMX_SSE_IMPL)
++#define VMX_HOT static inline __attribute__((always_inline))
++/* Constants live in one table in memory and are read through a pointer the compiler cannot see through (the empty
++ * asm), so each use is one memory operand: GCC would otherwise rebuild each from a GPR (mov, movd, pshufd) and keep
++ * them in xmm6-15, which on Win64 are callee-saved (the helper would save and restore them on every call). */
++static const uint32_t vmx_sse_kt[10][4] __attribute__((aligned(16))) = {
++    { 0x7F800000u, 0x7F800000u, 0x7F800000u, 0x7F800000u },   /* 0 exponent field */
++    { 0x7FC00000u, 0x7FC00000u, 0x7FC00000u, 0x7FC00000u },   /* 1 default QNaN */
++    { 0x7FFFFFFFu, 0x7FFFFFFFu, 0x7FFFFFFFu, 0x7FFFFFFFu },   /* 2 NJ: all but the sign */
++    { 0x7FFu, 0x7FFu, 0x7FFu, 0x7FFu },                       /* 3 11-bit double exponent */
++    { 0x1FFFFFFFu, 0x1FFFFFFFu, 0x1FFFFFFFu, 0x1FFFFFFFu },   /* 4 low 29 bits */
++    { 0x10000000u, 0x10000000u, 0x10000000u, 0x10000000u },   /* 5 float rounding midpoint */
++    { 1023u - 126u, 1023u - 126u, 1023u - 126u, 1023u - 126u }, /* 6 lowest fast exponent */
++    { 1023u + 127u, 1023u + 127u, 1023u + 127u, 1023u + 127u }, /* 7 highest fast exponent */
++    { 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u },   /* 8 sign */
++    { 0x00010203u, 0x04050607u, 0x08090A0Bu, 0x0C0D0E0Fu },   /* 9 byte swap (as bytes 3 2 1 0 7 6 5 4 ...) */
++};
++VMX_HOT const uint32_t (*vmx_sse_kp(void))[4] { const uint32_t (*p)[4] = vmx_sse_kt; __asm__("" : "+r"(p)); return p; }
++#define VMX_KI(n) _mm_load_si128((const __m128i*)vmx_sse_kp()[n])
++#define VMX_KF(n) _mm_load_ps((const float*)vmx_sse_kp()[n])
++VMX_HOT __m128i vmx_sse_bswap(__m128i v) {
++    return _mm_shuffle_epi8(v, VMX_KI(9));
++}
++VMX_HOT __m128i vmx_sse_ld(const void* p) { return vmx_sse_bswap(_mm_loadu_si128((const __m128i*)p)); }
++VMX_HOT void vmx_sse_st(void* p, __m128i v) { _mm_storeu_si128((__m128i*)p, vmx_sse_bswap(v)); }
++/* vmx_flush on each lane, branchless: a lane with exponent 0 keeps only its sign when VSCR[NJ] is set */
++VMX_HOT __m128i vmx_sse_njmask(uint32_t vscr) {   /* all but the sign when NJ is set, else 0; no branch */
++    return _mm_and_si128(_mm_set1_epi32(-(int)((vscr & VMX_NJ) != 0)), VMX_KI(2));
++}
++VMX_HOT __m128i vmx_sse_flush(__m128i x, __m128i nj) {
++    const __m128i den = _mm_cmpeq_epi32(_mm_and_si128(x, VMX_KI(0)), _mm_setzero_si128());
++    return _mm_andnot_si128(_mm_and_si128(den, nj), x);
++}
++VMX_HOT __m128 vmx_sse_ldf(const void* p, __m128i nj) { return _mm_castsi128_ps(vmx_sse_flush(vmx_sse_ld(p), nj)); }
++VMX_HOT void vmx_sse_st_fix(void* p, __m128 r, __m128i nj) {   /* vmx_fix, then vmx_flush, each lane */
++    const __m128 q = VMX_KF(1);
++    vmx_sse_st(p, vmx_sse_flush(_mm_castps_si128(_mm_blendv_ps(r, q, _mm_cmpunord_ps(r, r))), nj));
++}
++#if defined(__FMA__)
++#define VMX_SSE_SLOW 0
++VMX_HOT __m128 vmx_sse_fma(__m128 x, __m128 z, __m128 y, int* bad) { *bad = 0; return _mm_fmadd_ps(x, z, y); }   /* = fmaf */
++#else
++#define VMX_SSE_SLOW 1
++/* The lanes in the bit mask `bad` (the ones vmx_fmaf hands to fmaf) get fmaf's result, the others keep f: vmx_fmaf's
++ * slow path per lane, so every lane is its bits by construction. Out of line and cold, entered from the helper only. */
++static __attribute__((noinline, cold)) __m128 vmx_sse_fix_lanes(__m128 f, __m128 x, __m128 z, __m128 y, int bad) {
++    float fv[4], xv[4], zv[4], yv[4];
++    _mm_storeu_ps(fv, f); _mm_storeu_ps(xv, x); _mm_storeu_ps(zv, z); _mm_storeu_ps(yv, y);
++    for (int i = 0; i < 4; i++)
++        if (bad >> i & 1) fv[i] = fmaf(xv[i], zv[i], yv[i]);
++    return _mm_loadu_ps(fv);
++}
++VMX_HOT __m128 vmx_sse_fma(__m128 x, __m128 z, __m128 y, int* bad) {
++    /* vmx_fmaf: s = (double)x * (double)z + (double)y, lanes 0-1 and 2-3 */
++    const __m128d slo = _mm_add_pd(_mm_mul_pd(_mm_cvtps_pd(x), _mm_cvtps_pd(z)), _mm_cvtps_pd(y));
++    const __m128d shi = _mm_add_pd(_mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(x, x)), _mm_cvtps_pd(_mm_movehl_ps(z, z))),
++                                   _mm_cvtps_pd(_mm_movehl_ps(y, y)));
++    /* the low and the high 32 bits of each lane's s, in lane order */
++    const __m128i lo32 = _mm_castps_si128(_mm_shuffle_ps(_mm_castpd_ps(slo), _mm_castpd_ps(shi), _MM_SHUFFLE(2, 0, 2, 0)));
++    const __m128i hi32 = _mm_castps_si128(_mm_shuffle_ps(_mm_castpd_ps(slo), _mm_castpd_ps(shi), _MM_SHUFFLE(3, 1, 3, 1)));
++    /* vmx_fmaf's test: (u & 0x1FFFFFFF) != 0x10000000 && e - 897 < 254 (e = the 11-bit exponent) */
++    const __m128i e = _mm_and_si128(_mm_srli_epi32(hi32, 20), VMX_KI(3));
++    const __m128i bad4 = _mm_or_si128(
++        _mm_cmpeq_epi32(_mm_and_si128(lo32, VMX_KI(4)), VMX_KI(5)),
++        _mm_or_si128(_mm_cmplt_epi32(e, VMX_KI(6)), _mm_cmpgt_epi32(e, VMX_KI(7))));
++    *bad = _mm_movemask_ps(_mm_castsi128_ps(bad4));
++    return _mm_movelh_ps(_mm_cvtpd_ps(slo), _mm_cvtpd_ps(shi));   /* (float)s */
++}
++#endif
++VMX_EXT void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) {
++    const __m128i nj = vmx_sse_njmask(vscr);
++    const __m128 x = vmx_sse_ldf(a_, nj), y = vmx_sse_ldf(b_, nj), z = vmx_sse_ldf(c_, nj);
++    int bad; __m128 f = vmx_sse_fma(x, z, y, &bad);
++#if VMX_SSE_SLOW
++    if (__builtin_expect(bad != 0, 0)) f = vmx_sse_fix_lanes(f, x, z, y, bad);   /* before any store: d may alias */
++#endif
++    vmx_sse_st_fix(d_, f, nj);
++}
++VMX_EXT void vmx_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) {
++    const __m128 sg = VMX_KF(8);
++    const __m128i nj = vmx_sse_njmask(vscr);
++    const __m128 x = vmx_sse_ldf(a_, nj), y = _mm_xor_ps(vmx_sse_ldf(b_, nj), sg), z = vmx_sse_ldf(c_, nj);
++    int bad; __m128 f = vmx_sse_fma(x, z, y, &bad);   /* -vmx_fmaf(x, z, -y) */
++#if VMX_SSE_SLOW
++    if (__builtin_expect(bad != 0, 0)) f = vmx_sse_fix_lanes(f, x, z, y, bad);
++#endif
++    vmx_sse_st_fix(d_, _mm_xor_ps(f, sg), nj);
++}
++VMX_EXT void vmx_vsubfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) {
++    const __m128i nj = vmx_sse_njmask(vscr);
++    const __m128 x = vmx_sse_ldf(a_, nj), y = vmx_sse_ldf(b_, nj), z = _mm_sub_ps(x, y);
++    const __m128 q = VMX_KF(1);
++    __m128 r = _mm_blendv_ps(z, q, _mm_cmpunord_ps(z, z));                 /* vmx_fix */
++    r = _mm_blendv_ps(r, _mm_or_ps(y, q), _mm_cmpunord_ps(y, y));          /* B's NaN, quieted */
++    r = _mm_blendv_ps(r, _mm_or_ps(x, q), _mm_cmpunord_ps(x, x));          /* A's NaN first */
++    vmx_sse_st(d_, vmx_sse_flush(_mm_castps_si128(r), nj));
++}
++VMX_EXT uint32_t vmx_vcmpgtfp(VMX_D, VMX_A, VMX_B) {
++    const __m128 t = _mm_cmpgt_ps(_mm_castsi128_ps(vmx_sse_ld(a_)), _mm_castsi128_ps(vmx_sse_ld(b_)));
++    _mm_storeu_si128((__m128i*)d_, _mm_castps_si128(t));   /* all-ones / zero lanes: no byte swap needed */
++    const int m = _mm_movemask_ps(t);
++    return (uint32_t)((m == 15) << 3 | (m == 0) << 1);
++}
++#endif   /* KZ3_VMX_SSE_IMPL */
++#endif   /* VMX_SSE_FP */
++/* ---- KZ3 patch 1173 end ---- */
++
+ #ifdef __cplusplus
+ }
+ #endif

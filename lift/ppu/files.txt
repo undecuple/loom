@@ -1,0 +1,10 @@
+# The lifter files carried in ps3recomp/ (pin_series.py --files): the PPU lift pipeline, standard-library Python, and
+# the two headers the lifted code includes itself (ppu_setjmp.h is created by patch 1116).
+tools/ppu_loader.py
+tools/find_functions.py
+tools/ppu_lifter.py
+tools/lift_audit.py
+tools/ppu_disasm.py
+tools/elf_parser.py
+runtime/ppu/ppu_vmx.h
+runtime/ppu/ppu_setjmp.h

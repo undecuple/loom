@@ -1,0 +1,40 @@
+The read-mostly SPU dispatch gates in cache lines of their own on PE builds. Every direct hop, guess hop and lifted
+function entry reads about 25 runtime flags that are written once, but the linker placed them next to counters other
+SPU threads write all the time, so the reads missed. SPU_READ_MOSTLY puts the flags in a section of their own, which
+the PE linker sorts by name between aligned fences. Same variables and values; layout only, with a compile-time switch
+for the old layout.
+
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+index 51e0e439..a0727fca 100644
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -669,10 +669,25 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
+ #else
+ #  define SPU_GATE __attribute__((weak))
+ #endif
+-SPU_GATE int g_spu_ls_probe   = -1;  /* spu_ls_read_probe (SPU_LS_LOWREAD)      */
+-SPU_GATE int g_spu_smc_watch  = -1;  /* spu_ls_write_probe_smc (SPU_SMC_WATCH)  */
+-SPU_GATE int g_wws_code_probe = 0;   /* WWS code-buffer resolution, capped      */
+-SPU_GATE int g_wws_read_probe = 0;
++/* KZ3 patch 1102 (spu round 74): read-mostly gates in cache lines of their own (PE builds).
++ * Every direct hop, computed-hop guess and lifted function entry reads ~20 runtime flags (spu_hop_ok,
++ * spu_ib_guess_ok, spu_ls_dbg_armed, the drain and fa/fs/fm fast-path switches). They are written once at start or
++ * by opt-in diagnostics, but the linker had placed them next to counters other SPU threads write all the time
++ * (g_spu_stack_reset_n and g_kz3_trace_ctx shared a 64-byte line with g_spu_putllc_count, ++ on every PUTLLC of
++ * every SPU; g_pm_flow_ctx and g_spu_ib_guess with g_sn_defer; g_spu_launch_diag with g_kz3_fma_fb[4]), so the
++ * audio SPU's gate loads missed on lines bouncing between cores. SPU_READ_MOSTLY puts each definition in the PE
++ * section .data$kz3rm; the linker sorts .data$* by name, and spu_channels.c's 64-byte aligned fences in .data$kz3rl
++ * and .data$kz3rn bound the group, so no other variable shares its lines. -DSPU_NO_READ_MOSTLY = the old layout
++ * (A/B; set it for every runtime TU). Not a semantic change: same variables, same values. */
++#if defined(_WIN32) && defined(__GNUC__) && !defined(SPU_NO_READ_MOSTLY)
++#  define SPU_READ_MOSTLY __attribute__((section(".data$kz3rm")))
++#else
++#  define SPU_READ_MOSTLY
++#endif
++SPU_GATE SPU_READ_MOSTLY int g_spu_ls_probe   = -1;  /* spu_ls_read_probe (SPU_LS_LOWREAD)      */
++SPU_GATE SPU_READ_MOSTLY int g_spu_smc_watch  = -1;  /* spu_ls_write_probe_smc (SPU_SMC_WATCH)  */
++SPU_GATE SPU_READ_MOSTLY int g_wws_code_probe = 0;   /* WWS code-buffer resolution, capped      */
++SPU_GATE SPU_READ_MOSTLY int g_wws_read_probe = 0;
+ #define SPU_WWS_READ_CAP 48   /* KZ3 patch 1100: the WWS probes' print caps (their only effect), see spu_ls_dbg_armed */
+ #define SPU_WWS_CODE_CAP 6
+ SPU_GATE int g_spu_ls_rdiag   = -1;  /* any read diagnostic armed (see above)   */

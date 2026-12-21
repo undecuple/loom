@@ -1,0 +1,94 @@
+Lifted stores report writes into watched pages, so a host-side cache of guest memory (such as a renderer's texture
+cache) learns about them. The lifter's inline raw, vector and byte-reversed stores (stvx, dcbz, the byte-reversed
+stores, stvebx/stvehx/stvewx, stvlx/stvrx) test one byte per 64 KiB guest page for a note bit after the store, through
+PPU_ST_NOTE in the preamble, and a set bit calls ppu_store_note, a hook the runtime installs; the runtime's
+out-of-line vm_write* does the same. Reservation stores (stwcx/stdcx) and host-side writes are not covered. Rebased
+over upstream's VM_RAW_ST and vm_raw_st16 stores.
+
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index f794cfe..2d58f46 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -660,6 +660,18 @@ static inline __attribute__((always_inline)) uint64_t ppu_vmi_read64(uint64_t a)
+ #endif
+ /* ---- KZ3 patch 1091 end ---- */
+ 
++/* ---- KZ3 patch 2082 begin: inline store note ---- */
++/* KZ3 patch 2082: the inline stores below (stvx, dcbz, stwbrx, sthbrx, stdbrx, stvebx/ehx/ewx, stvlx/stvrx) write
++ * vm_base directly, so
++ * they run the same page test as vm_write* (runtime/ppu/ppu_loader.cpp, VM_STORE_NOTE): a page with the NOTE bit
++ * (0x10 in g_ppu_vm_page, the RSX local window once the renderer sets it) calls ppu_store_note after the store. */
++extern "C" unsigned char g_ppu_vm_page[65536];
++extern "C" void ppu_store_note(uint32_t ea, uint32_t size);
++#define PPU_ST_NOTE(ea, n)                                                                                   \\
++    do { if (__builtin_expect(__atomic_load_n(&g_ppu_vm_page[(uint32_t)(ea) >> 16], __ATOMIC_RELAXED) & 0x10u, 0)) \\
++             ppu_store_note((uint32_t)(ea), (n)); } while (0)
++/* ---- KZ3 patch 2082 end ---- */
++
+ /* Indirect call dispatch (bctrl/bctr) — implemented by the game project.
+  * Looks up the guest address in CTR via a hash table and calls the
+  * corresponding host function. Handles OPD resolution. */
+@@ -2926,7 +2938,8 @@ class PPULifter:
+                 loop = "for (uint32_t i = 16u - sh; i < 16u; i++) m[i - (16u - sh)] = s[i];"
+             return (f"{{ uint64_t ea = {_xea(ra, rb)}; uint32_t sh = (uint32_t)(ea & 0xF); "
+                     f"uint8_t* m = vm_base + (uint32_t)(ea & ~0xFULL); "
+-                    f"const uint8_t* s = (const uint8_t*)&ctx->vr[{vs}]; {loop} }}")
++                    f"const uint8_t* s = (const uint8_t*)&ctx->vr[{vs}]; {loop} "
++                    f"PPU_ST_NOTE(ea & ~0xFULL, 16); }}")   # patch 2082: the touched quadword
+ 
+         if mn == "lwaux":
+             rd, ra, rb = _reg_idx(ops[0]), _reg_idx(ops[1]), _reg_idx(ops[2])
+@@ -2936,7 +2949,7 @@ class PPULifter:
+         if mn == "stdbrx":
+             rs, ra, rb = _reg_idx(ops[0]), _reg_idx(ops[1]), _reg_idx(ops[2])
+             return (f"{{ uint64_t ea = {_xea(ra, rb)}; uint64_t raw = ctx->gpr[{rs}]; "
+-                    f"VM_RAW_ST(uint64_t, ea, raw); }}")   # host LE = byte-reversed
++                    f"VM_RAW_ST(uint64_t, ea, raw); PPU_ST_NOTE(ea, 8); }}")   # host LE = byte-reversed; note: 2082
+ 
+         # ------- String word load/store -------
+         # NB bytes (lswi: NB field, 0 = 32; lswx: XER[25:31]) move between memory
+@@ -2973,7 +2986,7 @@ class PPULifter:
+             rs, ra, rb = _reg_idx(ops[0]), _reg_idx(ops[1]), _reg_idx(ops[2])
+             return (f"{{ uint64_t ea = {_xea(ra,rb)}; "
+                     f"uint32_t raw = (uint32_t)ctx->gpr[{rs}]; "
+-                    f"VM_RAW_ST(uint32_t, ea, raw); }}")
++                    f"VM_RAW_ST(uint32_t, ea, raw); PPU_ST_NOTE(ea, 4); }}")   # patch 2082
+ 
+         if mn == "lhbrx":
+             rd, ra, rb = _reg_idx(ops[0]), _reg_idx(ops[1]), _reg_idx(ops[2])
+@@ -2994,7 +3007,7 @@ class PPULifter:
+             rs, ra, rb = _reg_idx(ops[0]), _reg_idx(ops[1]), _reg_idx(ops[2])
+             return (f"{{ uint64_t ea = {_xea(ra,rb)}; "
+                     f"uint16_t raw = (uint16_t)ctx->gpr[{rs}]; "
+-                    f"VM_RAW_ST(uint16_t, ea, raw); }}")
++                    f"VM_RAW_ST(uint16_t, ea, raw); PPU_ST_NOTE(ea, 2); }}")   # patch 2082
+ 
+         # ------- Load algebraic -------
+         if mn == "lwax":
+@@ -3031,7 +3044,7 @@ class PPULifter:
+             ra = _reg_idx(ops[0])
+             rb = _reg_idx(ops[1])
+             return (f"{{ uint64_t ea = ({_xea(ra,rb)}) & ~0x7FULL; "
+-                    f"memset(vm_base + (uint32_t)ea, 0, 128); }}")
++                    f"memset(vm_base + (uint32_t)ea, 0, 128); PPU_ST_NOTE(ea, 128); }}")   # patch 2082
+ 
+         if mn in ("dcbt", "dcbtst", "dcbf", "dcbst", "dcba", "icbi"):
+             return f"/* {mn}: cache hint, no-op */;"
+@@ -3129,7 +3142,7 @@ class PPULifter:
+             ra = _reg_idx(ops[1])
+             rb = _reg_idx(ops[2])
+             return (f"{{ uint64_t ea = ({_xea(ra,rb)}) & ~0xFULL; "
+-                    f"vm_raw_st16(ea, &ctx->vr[{vs}]); }}")
++                    f"vm_raw_st16(ea, &ctx->vr[{vs}]); PPU_ST_NOTE(ea, 16); }}")   # patch 2082
+ 
+         # Cell unaligned vector loads (CBEA / AltiVec): lvlx loads bytes
+         # [EA&15 .. 15] of the aligned quadword left-justified into vD and
+@@ -3178,7 +3191,7 @@ class PPULifter:
+             return (f"{{ uint64_t ea = {_xea(ra,rb)}; "
+                     f"ea &= ~{size - 1}ULL; "
+                     f"{{ uint{size*8}_t _e; memcpy(&_e, (const uint8_t*)&ctx->vr[{vs}] + (ea & 15), {size}); "
+-                    f"VM_RAW_ST(uint{size*8}_t, ea, _e); }} }}")
++                    f"VM_RAW_ST(uint{size*8}_t, ea, _e); }} PPU_ST_NOTE(ea, {size}); }}")   # patch 2082
+ 
+         if mn == "lvsl" or mn == "lvsr":
+             vd = int(ops[0][1:]) if ops[0].startswith("v") else _reg_idx(ops[0])

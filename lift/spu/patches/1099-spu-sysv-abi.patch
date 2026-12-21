@@ -1,0 +1,203 @@
+Lifted SPU functions use the System V calling convention on Win64 (SPU_ABI). Under the Microsoft x64 convention
+xmm6-xmm15, rsi and rdi are callee-saved, so with direct hops a hot loop saved and restored up to ten vector and six
+general registers per iteration; under sysv_abi chains of lifted functions save nothing and a runtime function that
+calls into lifted code saves them once. The lifter marks lifted functions, their declarations, dispatch stubs and
+tables SPU_ABI, and the compiler rejects a pointer of the other convention, so the build checks itself. Because the
+compiler emits no Win64 unwind data for sysv_abi functions, the runtime's halt and stack-reset jumps use a frameless
+setjmp on MinGW x64. Off Win64 SPU_ABI is empty and nothing changes. Needs a relift.
+
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+index bab8a23..e257b5e 100644
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -17,6 +17,38 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
++/* KZ3 patch 1099 (spu round 73): lifted SPU functions use the System V calling convention on Win64. The Microsoft
++ * x64 convention makes xmm6-xmm15, rsi and rdi callee-saved, so every lifted function that uses them saved and
++ * restored up to ten xmm registers on each entry and exit, and direct hops (patch 1096) between lifted functions
++ * enter and leave one function per SPU transfer (spu_func_0000D100 of the audio mixer job: 10 xmm stores and loads
++ * and 6 pushes and pops per loop iteration). Under sysv_abi all xmm registers are caller-saved: chains of lifted
++ * functions save nothing, and a runtime (ms_abi) function that calls into lifted code saves them once. Every
++ * function-pointer type that holds lifted code (spu_fn, spu_hop_fn, spu_lifted_fn, spu_lifted_entry_fn, tramp_fn,
++ * ...) and every function stored in one carries SPU_ABI, so caller and callee always agree (C diagnoses a
++ * mismatched pointer assignment). -DSPU_SYSV_ABI=0 (for every TU) = the default convention. */
++#if !defined(SPU_SYSV_ABI)
++#  if defined(_WIN64) && defined(__GNUC__)
++#    define SPU_SYSV_ABI 1
++#  else
++#    define SPU_SYSV_ABI 0
++#  endif
++#endif
++#if SPU_SYSV_ABI && defined(_WIN64)
++#  define SPU_ABI __attribute__((sysv_abi))
++#else
++#  define SPU_ABI
++#endif
++/* GCC emits no Win64 unwind data (.pdata/.xdata) for sysv_abi functions, and MinGW's setjmp() records its frame
++ * so that longjmp unwinds the stack through RtlUnwindEx, which cannot walk a lifted frame without that data (spu
++ * round 73: the K2 audio policy module stalled at its first halt longjmp). The SPU runtime's halt and stack-reset
++ * jumps run no unwind handlers, so they use the frameless form (_setjmp(buf, NULL): longjmp only restores the
++ * saved registers). */
++#if SPU_SYSV_ABI && defined(_WIN64) && defined(__MINGW64__)
++#  define SPU_SETJMP(b) _setjmp((b), NULL)
++#else
++#  define SPU_SETJMP(b) setjmp(b)
++#endif
++
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+@@ -343,7 +375,7 @@ typedef struct spu_context {
+      * per MFC channel access: 15-30 % of each SPU host thread's time in KZ3's
+      * movies. A context is pinned to one host thread, and a nested run on the same
+      * thread uses its own context, so per-context state means the same thing. */
+-    void   (*tramp_fn)(struct spu_context*);  /* pending cross-function transfer */
++    void   (SPU_ABI *tramp_fn)(struct spu_context*);  /* pending cross-function transfer (SPU_ABI: patch 1099) */
+     uint32_t pch_ring[8];                     /* last trampoline-hop PCs */
+     unsigned pch_n;
+     uint32_t recent_pc[256];                  /* last drain steps ([pm-end]); KZ3 patch 1068: 256 (was 32), with
+@@ -998,7 +1030,7 @@ static inline int spu_channel_has_data(const spu_channel* ch)
+ 
+ /* Indirect-branch dispatcher (spu_channels.c): resolves ctx->pc to a lifted
+  * function in the active image and runs it. Referenced by SPU_RET/SPU_DRAIN. */
+-void spu_indirect_branch(spu_context* ctx);
++SPU_ABI void spu_indirect_branch(spu_context* ctx);
+ 
+ /* Pending cross-function transfer target; NULL when none. Thread-local: each
+  * spu_context is pinned to one host thread for its lifetime. */
+@@ -1015,7 +1047,7 @@ void spu_indirect_branch(spu_context* ctx);
+ /* Central per-transfer hooks (stubbed in spu_drain.c until their milestones). */
+ void yz_lockstep_tick(spu_context* ctx);             /* round-robin token gate */
+ /* Complete ordered hop; the launch-only ABI above does not tick lockstep. */
+-void spu_drain_hop(spu_context* ctx, void (*fn)(spu_context*));
++void spu_drain_hop(spu_context* ctx, void (SPU_ABI *fn)(spu_context*));
+ extern unsigned g_spu_stack_reset_count; /* read-only outside registration */
+ static inline int spu_stack_reset_needed(const spu_context* ctx)
+ {
+@@ -1035,7 +1067,7 @@ void spu_task_launch_check_full(spu_context* ctx, void* fn); /* SPURS task-launc
+ #define spu_recent_mark(ctx, kind, pcv) \
+     ((ctx)->recent_pc[(ctx)->recent_n++ & 255] = ((uint32_t)(kind) << 28) | (((uint32_t)(ctx)->host_depth & 0xFFu) << 20) | \
+                                                  ((uint32_t)(pcv) & 0x3FFFFu))
+-void spu_check_stack_reset(spu_context* ctx, void (*fn)(spu_context*));
++void spu_check_stack_reset(spu_context* ctx, void (SPU_ABI *fn)(spu_context*));
+ void spu_launch_ls0_end(spu_context* ctx);
+ extern int g_spu_launch_diag;              /* 1: always the full hook (diagnostics or KZ3_SPU_FASTCG < 1039) */
+ extern uint32_t g_spu_depth_max;           /* spu_depth_guard's limit, 0 until its first call (or always,
+@@ -1052,7 +1084,7 @@ static inline __attribute__((always_inline)) void spu_task_launch_check(spu_cont
+     const uint32_t pc = (uint32_t)ctx->pc & SPU_LS_MASK;
+     ctx->recent_pc[ctx->recent_n++ & 255] = pc;
+     if (__builtin_expect(g_spu_stack_reset_n != 0, 0) && ctx->host_depth && !ctx->policy_mode)
+-        spu_check_stack_reset(ctx, (void (*)(spu_context*))fn);
++        spu_check_stack_reset(ctx, (void (SPU_ABI *)(spu_context*))fn);
+     /* same test as the full hook: a job branching to LS 0 (not on the first step) is complete */
+     if (__builtin_expect(ctx->steps++ && pc == 0, 0) && !ctx->policy_mode && ctx->image_id > 0)
+         spu_launch_ls0_end(ctx);
+@@ -1086,8 +1118,8 @@ int  spu_tailret_enabled(void);
+  * decode the guest-planted branch at LS 0 into ctx->pc, and return the
+  * dispatcher to run instead of the interrupted transfer. Returns `tf`
+  * unchanged (interrupt not taken) if LS 0 holds no branch instruction. */
+-void (*spu_take_interrupt(spu_context* ctx,
+-                          void (*tf)(spu_context*)))(spu_context*);
++void (SPU_ABI *spu_take_interrupt(spu_context* ctx,
++                          void (SPU_ABI *tf)(spu_context*)))(spu_context*);
+ /* SPU_IRQWAIT_DIAG=1 (spu_drain.c): interrupts enabled with nothing pending to
+  * take. A guest that enables interrupts and spins until its handler runs (a
+  * job manager waiting on an event) reports what it is waiting on every 2^22
+@@ -1123,7 +1155,7 @@ static inline __attribute__((always_inline)) void spu_drain_call(spu_context* ct
+  * checks every condition under which spu_indirect_branch would do anything else and returns its lookup result,
+  * or 0 (then the old trampoline path runs). The host stack does not grow (tail calls). KZ3_SPU_HOP=0 = old path;
+  * any dispatch diagnostic switch (SPU_TAILRET, SPU_JOBTRACE, SPU_POLLTRACE, ...) also turns it off. */
+-typedef void (*spu_hop_fn)(spu_context*);
++typedef void (SPU_ABI *spu_hop_fn)(spu_context*);
+ /* KZ3 patch 1097 (spu round 72): a computed hop to ctx->hop_ret_pc (the innermost open bracket's return pc) returns
+  * to the host caller with pc = the target and nothing pending. The old path set the resolver trampoline and returned;
+  * the bracket's drain then saw "resolver pending, pc == its return pc" and returned before any hook (the first test
+@@ -1200,7 +1232,7 @@ extern uint64_t g_spu_task_pol_bits[16];
+ extern int g_spu_task_pol_big;
+ #define SPU_IBG_TASKSET_TASK_LO 0x3000u    /* = SPU_TASKSET_TASK_LO (spu_channels.c, static assert there) */
+ #define SPU_IBG_JOB_RETURN_LS   0x3FF00u   /* = SPU_JOB_RETURN_LS */
+-int spu_ib_guess_register(const uint32_t* addrs, void (*const* fns)(spu_context*), int n);
++int spu_ib_guess_register(const uint32_t* addrs, void (SPU_ABI *const* fns)(spu_context*), int n);
+ static inline __attribute__((always_inline)) int spu_ib_guess_ok(const spu_context* ctx, uint32_t g, int gid)
+ {
+     if (g == 0 || g == 0xA00u || g == SPURS_TASKSET_PM_SYSCALL_LS || g == SPU_IBG_JOB_RETURN_LS || g == 0x4A40u ||
+@@ -1317,7 +1349,7 @@ static inline void spu_pchist_tick(const spu_context* ctx)
+                 g_spu_trampoline_fn = 0;                                   \
+                 break;                                                     \
+             }                                                              \
+-            void (*_tf)(spu_context*) = g_spu_trampoline_fn;    \
++            void (SPU_ABI *_tf)(spu_context*) = g_spu_trampoline_fn;    \
+             g_spu_trampoline_fn = 0;                            \
+             if (g_yz_lockstep_on) yz_lockstep_tick(ctx);       \
+             spu_task_launch_check((ctx), (void*)_tf);          \
+diff --git a/tools/spu_lifter.py b/tools/spu_lifter.py
+index 11a58f8..8724465 100644
+--- a/tools/spu_lifter.py
++++ b/tools/spu_lifter.py
+@@ -99,8 +99,8 @@ extern "C" {
+  * musttail fast path spu_indirect_branch_mt (runtime/spu/spu_dispatch_mt.c) and
+  * define SPU_USE_DISPATCH_MT for the lifted TUs; dispatch sites below go
+  * through SPU_IB_DISPATCH so the choice is a compile-time switch. */
+-void spu_indirect_branch(spu_context* ctx);
+-void spu_indirect_branch_mt(spu_context* ctx);
++SPU_ABI void spu_indirect_branch(spu_context* ctx);   /* SPU_ABI: KZ3 patch 1099 (spu_context.h) */
++SPU_ABI void spu_indirect_branch_mt(spu_context* ctx);
+ #ifdef SPU_USE_DISPATCH_MT
+ #  define SPU_IB_DISPATCH spu_indirect_branch_mt
+ #else
+@@ -1119,14 +1119,14 @@ class SPULifter:
+     def emit_header(self) -> str:
+         lines = [HEADER_PREAMBLE, ""]
+         for f in self.functions:
+-            lines.append(f"void {f.name}(spu_context* ctx);")
++            lines.append(f"SPU_ABI void {f.name}(spu_context* ctx);")   # SPU_ABI: KZ3 patch 1099
+         defined = {f.start_addr for f in self.functions}
+         for t in sorted(self.call_targets | self.branch_targets):
+             if t not in defined:
+-                lines.append(f"void {self.prefix}spu_func_{t:08X}(spu_context* ctx); /* external */")
++                lines.append(f"SPU_ABI void {self.prefix}spu_func_{t:08X}(spu_context* ctx); /* external */")
+         lines.append("")
+         lines.append("/* Runtime glue (runtime/spu/spu_channels.c) */")
+-        lines.append("void spu_register_function(uint32_t addr, void (*fn)(spu_context*));")
++        lines.append("void spu_register_function(uint32_t addr, void (SPU_ABI *fn)(spu_context*));")
+         lines.append("/* Call once at init to register this image's functions for")
+         lines.append(" * indirect-branch dispatch (spu_indirect_branch). */")
+         lines.append(f"void {self.prefix}spu_recomp_register(void);")
+@@ -1139,7 +1139,7 @@ class SPULifter:
+         lines.append("static int s_spu_ib_gid;")
+         lines.append("")
+         for f in self.functions:
+-            lines.append(f"void {f.name}(spu_context* ctx) {{")
++            lines.append(f"SPU_ABI void {f.name}(spu_context* ctx) {{")
+             # KZ3 patch 1082: one LS base / debug-gate snapshot per function that touches LS (see SOURCE_PREAMBLE).
+             if any("spu_ls_read128(" in b or "spu_ls_write128(" in b for b in f.body_lines):
+                 lines.append("    SPU_LS_LOCALS")
+@@ -1161,7 +1161,7 @@ class SPULifter:
+             lines.append(" * function detector did not seed (typically conditional")
+             lines.append(" * branches that escape a function's range). */")
+             for t in externs:
+-                lines.append(f"void {self.prefix}spu_func_{t:08X}(spu_context* ctx) {{")
++                lines.append(f"SPU_ABI void {self.prefix}spu_func_{t:08X}(spu_context* ctx) {{")
+                 pc = self._pc(t) if self.reloc else f"0x{t:X}u"
+                 lines.append(f"    ctx->pc = {pc}; "
+                              f"g_spu_trampoline_fn = spu_indirect_branch; return;")
+@@ -1169,7 +1169,7 @@ class SPULifter:
+             lines.append("")
+ 
+         lines.append("/* Function table */")
+-        lines.append("typedef struct { uint32_t addr; void (*func)(spu_context*); const char* name; } spu_func_entry;")
++        lines.append("typedef struct { uint32_t addr; void (SPU_ABI *func)(spu_context*); const char* name; } spu_func_entry;")
+         lines.append("static const spu_func_entry spu_function_table[] = {")
+         for f in self.functions:
+             lines.append(f'    {{ 0x{f.start_addr:08X}u, {f.name}, "{f.name}" }},')
+@@ -1182,7 +1182,7 @@ class SPULifter:
+         tg = sorted(getattr(self, "ib_guess_targets", set()))
+         if tg:   # KZ3 patch 1098
+             lines.append("    static const uint32_t ga[] = { " + ", ".join(f"0x{t:X}u" for t in tg) + " };")
+-            lines.append("    static void (*const gf[])(spu_context*) = { "
++            lines.append("    static void (SPU_ABI *const gf[])(spu_context*) = { "
+                          + ", ".join(f"{self.prefix}spu_func_{t:08X}" for t in tg) + " };")
+             lines.append(f"    s_spu_ib_gid = s_spu_ib_gid ? -1 : spu_ib_guess_register(ga, gf, {len(tg)});")
+         lines.append("}")

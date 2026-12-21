@@ -1,0 +1,66 @@
+Opt-in inline guest loads in the lifter preamble. A guest load from a page whose byte in a per-64-KiB page table has a
+read bit becomes a relaxed atomic load from the guest base plus a byte swap, instead of a call into vm_read8/16/32/64;
+the runtime sets the bit only on ordinary memory, never on the null page, the raw SPU window or pages whose reads have
+side effects, and every other page calls vm_read* as before. Stores stay out of line. PPU_VMI_DISABLE turns the inline
+path off at compile time.
+
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index 4dff97c..6809636 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -575,6 +575,55 @@ static inline uint64_t ppc_mulhdu(uint64_t a, uint64_t b) {
+ /* VM base pointer (defined by game project) */
+ extern "C" uint8_t* vm_base;
+ 
++/* ---- KZ3 patch 1091 begin: inline guest loads (opt-in, KZ3_VM_INLINE=1) ----
++ * Every guest load of the lifted code was a call into vm_read8/16/32/64. Here a load from a page whose byte in
++ * g_ppu_vm_page (one byte per 64 KiB guest page) has the RD bit is a relaxed atomic load from vm_base + ea and a
++ * byte swap: relaxed atomic, so the compiler can neither hoist a poll loop's load out of the loop nor tear it, and on
++ * x86-64 it is one mov. The page-byte gate follows soyjxck/ps3recomp (the Drakengard 3 fork, MIT: ppu_vm_page.h,
++ * ppu_vm_fast.h); RD only here, stores stay out of line. The runtime sets RD (ppu_loader.cpp, vm_fast_init) only
++ * when KZ3_VM_INLINE=1 is set and no read diagnostic is armed (patch 1080's read conditions), and never on the null
++ * page (page 0), the raw SPU window and above (0xE000-0xFFFF: problem-state registers whose loads have side effects)
++ * or the page of the GCM ref word (ppu_hle_inject_base + 0x2008: its reads publish fences, GCM_REFPOLL); those and
++ * every page until then call vm_read* as before. Like 1080's gate, only the first byte's page is tested. */
++#if defined(__GNUC__) && !defined(PPU_VMI_DISABLE)
++extern "C" unsigned char g_ppu_vm_page[65536];
++#define PPU_VM_PAGE_RD 1u
++typedef uint16_t __attribute__((may_alias)) ppu_vmi_u16;
++typedef uint32_t __attribute__((may_alias)) ppu_vmi_u32;
++typedef uint64_t __attribute__((may_alias)) ppu_vmi_u64;
++static inline __attribute__((always_inline)) int ppu_vmi_ok(uint32_t ea) {
++    return __atomic_load_n(&g_ppu_vm_page[ea >> 16], __ATOMIC_RELAXED) & PPU_VM_PAGE_RD;
++}
++static inline __attribute__((always_inline)) uint8_t ppu_vmi_read8(uint64_t a) {
++    const uint32_t ea = (uint32_t)a;
++    if (__builtin_expect(ppu_vmi_ok(ea), 1)) return __atomic_load_n(vm_base + ea, __ATOMIC_RELAXED);
++    return vm_read8(a);
++}
++static inline __attribute__((always_inline)) uint16_t ppu_vmi_read16(uint64_t a) {
++    const uint32_t ea = (uint32_t)a;
++    if (__builtin_expect(ppu_vmi_ok(ea), 1))
++        return __builtin_bswap16(__atomic_load_n((const ppu_vmi_u16*)(vm_base + ea), __ATOMIC_RELAXED));
++    return vm_read16(a);
++}
++static inline __attribute__((always_inline)) uint32_t ppu_vmi_read32(uint64_t a) {
++    const uint32_t ea = (uint32_t)a;
++    if (__builtin_expect(ppu_vmi_ok(ea), 1))
++        return __builtin_bswap32(__atomic_load_n((const ppu_vmi_u32*)(vm_base + ea), __ATOMIC_RELAXED));
++    return vm_read32(a);
++}
++static inline __attribute__((always_inline)) uint64_t ppu_vmi_read64(uint64_t a) {
++    const uint32_t ea = (uint32_t)a;
++    if (__builtin_expect(ppu_vmi_ok(ea), 1))
++        return __builtin_bswap64(__atomic_load_n((const ppu_vmi_u64*)(vm_base + ea), __ATOMIC_RELAXED));
++    return vm_read64(a);
++}
++#define vm_read8(a)  ppu_vmi_read8(a)
++#define vm_read16(a) ppu_vmi_read16(a)
++#define vm_read32(a) ppu_vmi_read32(a)
++#define vm_read64(a) ppu_vmi_read64(a)
++#endif
++/* ---- KZ3 patch 1091 end ---- */
++
+ /* Indirect call dispatch (bctrl/bctr) — implemented by the game project.
+  * Looks up the guest address in CTR via a hash table and calls the
+  * corresponding host function. Handles OPD resolution. */

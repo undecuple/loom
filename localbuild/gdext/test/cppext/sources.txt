@@ -1,0 +1,4 @@
+# The godot-cpp probe's allow-list (synthetic test).
+register_types.cpp
+probe_class.cpp
+rd_target.cpp

@@ -1,0 +1,68 @@
+# lift/imports: the system-call list
+
+Which firmware library functions the player's executable imports, and which syscalls the lifted code makes, set
+against the port's own handler rows. Every import or syscall is native, reviewed-stub or missing, and the table shows
+the first fatal report of the latest boot run. It runs at build time and runs no game code.
+
+A missing import or syscall stays fatal in the game. The port refuses to start, or it stops with a report the first
+time the guest calls it. There is no log-and-continue mode, here or in the game. This table shows the same gaps
+before any run.
+
+## The tools
+
+```sh
+python3 lift/imports/elf_imports.py EBOOT.ELF --out local/imports/elf.json
+python3 lift/imports/import_status.py --registry local/imports/registry.json --imports local/imports/elf.json \
+    [--syscalls local/imports/syscalls.json] [--fatal RUN/fatal.txt] [--json local/imports/status.json]
+```
+
+`import_status.py --elf EBOOT.ELF` reads the executable directly instead of `--imports`.
+
+**`elf_imports.py`** reads the import table: PT_PROC_PRX_PARAM (0x60000002) gives `libstub_start..libstub_end`, and
+each module entry there names a library and points at its NID table. Every pointer must land in a PT_LOAD segment's
+file bytes; anything else refuses the file and says why. An encrypted SELF is refused: the build takes the player's
+already-decrypted executable only. The output lists modules, counts and NIDs, but no addresses. It is game-derived
+all the same, so it stays in the port's ignored `local/` folder.
+
+**`import_status.py`** fails (`IMPORTS FAIL`, exit 1) when:
+- an imported function or a used syscall has no handler row;
+- the executable has variable or TLS-variable imports, which the port can't bind;
+- the registry gives an NID or a syscall number twice, or a status other than `native` and `reviewed-stub`.
+
+Bad input files exit 2. Rows the port has but the executable doesn't import are counted as `unused_rows`.
+
+**`--fatal`** reads a boot run's fatal report file. Its first line naming `import-unresolved` or
+`syscall-unimplemented` is shown, and any NID on that line is marked in the table.
+
+## Formats
+
+| File | Schema | Written by |
+|---|---|---|
+| The executable's imports | `loom.elf-imports/1` | `elf_imports.py` |
+| The port's handler rows | `loom.import-registry/1` | the port, from its handler tables |
+| The syscalls the lifted code makes (optional) | `loom.syscalls-used/1` | the port's lift |
+| The report (optional) | `loom.import-status/1` | `import_status.py --json` |
+
+```json
+{"schema": "loom.import-registry/1", "title": "demo",
+ "imports": [{"nid": "0x11111111", "module": "sysPrxForUser", "name": "sys_example", "status": "native"}],
+ "syscalls": [{"number": 402, "name": "sys_example_read", "status": "reviewed-stub"}]}
+```
+
+`reviewed-stub` is a fixed answer that someone reviewed, with a note in the port saying why it is right.
+
+## Test
+
+```sh
+python3 -m unittest discover -s lift/imports   # 13 tests on synthetic executables and registries
+```
+
+The tests build small executables with import tables. They check the modules and NIDs in table order, and every
+refusal (an encrypted SELF, a wrong machine, a bad magic, an NID table outside the file, a bad entry size). They
+also check each failure of the status table, the first fatal and the JSON report. On the same synthetic executable,
+the lifter's own import reader gave the same modules and NIDs in the same order.
+
+## Origin
+
+The table walk follows the import table reader of kz3-godot's `port_kit/ps3_elf.cpp` (872b457), which reads it the
+way the lifter's `ppu_loader.py` does. Rewritten here in Python, from that description.

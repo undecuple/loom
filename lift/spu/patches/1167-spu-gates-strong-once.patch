@@ -1,0 +1,61 @@
+The SPU diagnostic gates become strong variables defined once. They were weak definitions in spu_context.h, so every
+including translation unit emitted its own copy, and the MinGW linker resolves a weak symbol that is not first in its
+section to the wrong address. The header now only declares them extern; the runtime defines them in one place with the
+same initial values, and host tests that include the header without the runtime get them from a stub file. With
+default settings the values do not change.
+
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -677,15 +677,11 @@
+  * 4 loads and 3 branches per lqd in a retail title's hottest job; one is a
+  * load and a branch. */
+ 
+-/* The diagnostic gates the inline helpers below read. Defined here rather than
+- * in spu_channels.c, as one merged definition per program (selectany / weak),
+- * so every target that includes this header links whether or not it builds
+- * spu_channels.c -- the SPU unit tests and sync_stress do not. */
+-#if defined(_MSC_VER)
+-#  define SPU_GATE __declspec(selectany)
+-#else
+-#  define SPU_GATE __attribute__((weak))
+-#endif
++/* The diagnostic gates the inline helpers below read. KZ3 patch 1167: declared here, defined once as strong
++ * variables (spu_channels.c; g_spu_irqwait_diag in spu_drain.c). They used to be weak definitions in this header, one
++ * copy per including TU; MinGW GNU ld 2.46 resolves a weak symbol that is not first in its section to twice its
++ * offset, so every reader of a gate hit the wrong word of the first TU's group. A target that includes this header
++ * but does not link spu_channels.c / spu_drain.c adds spu_gate_stubs.c (runtime/spu), never both. */
+ /* KZ3 patch 1102 (spu round 74): read-mostly gates in cache lines of their own (PE builds).
+  * Every direct hop, computed-hop guess and lifted function entry reads ~20 runtime flags (spu_hop_ok,
+  * spu_ib_guess_ok, spu_ls_dbg_armed, the drain and fa/fs/fm fast-path switches). They are written once at start or
+@@ -701,14 +697,14 @@
+ #else
+ #  define SPU_READ_MOSTLY
+ #endif
+-SPU_GATE SPU_READ_MOSTLY int g_spu_ls_probe   = -1;  /* spu_ls_read_probe (SPU_LS_LOWREAD)      */
+-SPU_GATE SPU_READ_MOSTLY int g_spu_smc_watch  = -1;  /* spu_ls_write_probe_smc (SPU_SMC_WATCH)  */
+-SPU_GATE SPU_READ_MOSTLY int g_wws_code_probe = 0;   /* WWS code-buffer resolution, capped      */
+-SPU_GATE SPU_READ_MOSTLY int g_wws_read_probe = 0;
++extern int g_spu_ls_probe;  /* spu_ls_read_probe (SPU_LS_LOWREAD)      */
++extern int g_spu_smc_watch;  /* spu_ls_write_probe_smc (SPU_SMC_WATCH)  */
++extern int g_wws_code_probe;   /* WWS code-buffer resolution, capped      */
++extern int g_wws_read_probe;
+ #define SPU_LS_DIAG_GATES 1   /* KZ3 patch 1118 (PR #445): host tests key on it */
+-SPU_GATE SPU_READ_MOSTLY int g_spu_ls_rdiag   = -1;  /* any read diagnostic armed (see above)   */
+-SPU_GATE SPU_READ_MOSTLY int g_spu_ls_wdiag   = -1;  /* any write diagnostic armed              */
+-SPU_GATE SPU_READ_MOSTLY int g_spu_wws_probe  = -1;  /* SPU_WWS_PROBE: the WWS buffer/code logs */
++extern int g_spu_ls_rdiag;  /* any read diagnostic armed (see above)   */
++extern int g_spu_ls_wdiag;  /* any write diagnostic armed              */
++extern int g_spu_wws_probe;  /* SPU_WWS_PROBE: the WWS buffer/code logs */
+ static inline int spu_ls_wws_probe_on(void)
+ {
+     if (g_spu_wws_probe < 0) g_spu_wws_probe = getenv("SPU_WWS_PROBE") ? 1 : 0;
+@@ -1200,7 +1196,7 @@
+  * job manager waiting on an event) reports what it is waiting on every 2^22
+  * such dispatches. g_spu_irqwait_diag is -1 until the first call reads the
+  * variable, then 0/1, so with it off the dispatch loop pays one load. */
+-SPU_GATE int g_spu_irqwait_diag = -1;
++extern int g_spu_irqwait_diag;
+ void spu_irqwait_diag(spu_context* ctx);
+ 
+ /* Drain a translated call up to its explicit architectural return PC. */

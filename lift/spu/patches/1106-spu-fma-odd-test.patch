@@ -1,0 +1,30 @@
+The -mfma fast path of the fused multiply-add family tests its result for odd lanes (non-zero below 2^-125, or
+exponent 255) in four vector ops instead of seven: adding a constant to the magnitude maps the normal range below a
+signed bound, so one compare marks the non-normal lanes and a ptest against the magnitude clears the zero lanes. The
+same lanes take the double path, so results are the same bits (checked on every 32-bit result word). A compile-time
+switch restores the old test.
+
+--- a/runtime/spu/spu_helpers.h
++++ b/runtime/spu/spu_helpers.h
+@@ -803,11 +803,21 @@
+         if (negb) B = _mm_xor_ps(B, sgn);
+         if (negc) C = _mm_xor_ps(C, sgn);
+         const __m128 r4 = _mm_fmadd_ps(A, B, C);
+         const __m128i ab = _mm_and_si128(_mm_castps_si128(r4), _mm_set1_epi32(0x7FFFFFFF));
++#ifndef SPU_FMA_ODD4
++#  define SPU_FMA_ODD4 1
++#endif
++#if SPU_FMA_ODD4   /* KZ3 patch 1106: |r| + 0x7F000000 > -0x01800001 (signed) = not normal; ptest with |r| drops zeros */
++        /* kz3-fmaodd begin */
++        const __m128i nn = _mm_cmpgt_epi32(_mm_add_epi32(ab, _mm_set1_epi32(0x7F000000)), _mm_set1_epi32(-0x01800001));
++        if (__builtin_expect(_mm_testz_si128(nn, ab), 1)) { u128 r; memcpy(&r, &r4, 16); return r; }
++        /* kz3-fmaodd end */
++#else
+         const __m128i odd = _mm_or_si128(
+             _mm_andnot_si128(_mm_cmpeq_epi32(ab, _mm_setzero_si128()), _mm_cmplt_epi32(ab, _mm_set1_epi32(0x01000000))),
+             _mm_cmpgt_epi32(ab, _mm_set1_epi32(0x7F7FFFFF)));
+         if (__builtin_expect(_mm_testz_si128(odd, odd), 1)) { u128 r; memcpy(&r, &r4, 16); return r; }
++#endif
+     }
+ #endif
+     __m128 A0, B0, C0; memcpy(&A0, &a, 16); memcpy(&B0, &b, 16); memcpy(&C0, &c, 16);

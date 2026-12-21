@@ -1,0 +1,12 @@
+{"schema": "port-derive/1",
+ "steps": [
+  {"id": "lift", "version": "lift_ppc 1",
+   "cmd": ["python3", "-I", "tools/lift_ppc.py", "{in:eboot}", "{out}"],
+   "tool_files": ["tools/lift_ppc.py"],
+   "inputs": {"eboot": "input:PS3_GAME/USRDIR/EBOOT.ELF"},
+   "outputs": ["ppu_recomp.h", "ppu_recomp_000.cpp", "ppu_recomp_table.cpp"]},
+  {"id": "level", "version": "unpack_level 1",
+   "cmd": ["python3", "-I", "tools/unpack_level.py", "{in:data}", "{out}"],
+   "tool_files": ["tools/unpack_level.py"],
+   "inputs": {"data": "input:PS3_GAME/USRDIR/data.psarc"},
+   "outputs": ["pillars.json"]}]}

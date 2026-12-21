@@ -1,0 +1,8 @@
+; Written by Loom localbuild/gdext from port.gdextension.in.
+[configuration]
+entry_symbol = "@PORT_ENTRY@"
+compatibility_minimum = "@GODOT_COMPATIBILITY_MINIMUM@"
+reloadable = false
+
+[libraries]
+@PORT_GDEXT_KEY@ = "res://bin/@PORT_LIB_FILE@"

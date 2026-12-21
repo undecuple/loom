@@ -1,0 +1,11 @@
+; Synthetic capture fixture: no game data. Used by capture/test/run_test.sh.
+config_version=5
+
+[application]
+
+config/name="capture-fixture"
+run/main_scene="res://scene.tscn"
+
+[rendering]
+
+renderer/rendering_method="gl_compatibility"

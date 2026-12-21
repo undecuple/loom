@@ -1,0 +1,64 @@
+Opt-in diagnostics: a runtime switch counts the exponent-255 recompute lanes of patches 1071 and 1079 by op and
+operand class, by call site (the cold function's return address, that is the lifted function) and by word, through a
+hook in the runtime that prints periodic summaries. Off by default it costs one load on the cold path; results are
+unchanged either way. Later patches build on its hunks.
+
+--- a/runtime/spu/spu_helpers.h	2026-10-14 13:13:30.466890088 -0500
++++ b/runtime/spu/spu_helpers.h	2026-10-14 13:13:42.608905030 -0500
+@@ -242,7 +242,13 @@
+ #  define SPU_XR_COLD static __attribute__((noinline, cold))
+ #endif
+ enum { SPU_XR_FA, SPU_XR_FS, SPU_XR_FM, SPU_XR_FCEQ, SPU_XR_FCGT, SPU_XR_FCMEQ, SPU_XR_FCMGT,
+-       SPU_XR_CFLTS, SPU_XR_CFLTU, SPU_XR_CSFLT, SPU_XR_CUFLT };
++       SPU_XR_CFLTS, SPU_XR_CFLTU, SPU_XR_CSFLT, SPU_XR_CUFLT, SPU_XR_FMA };
++/* KZ3 patch 1088 (spu round 67, diagnostic, opt-in): KZ3_SPU_XRSTATS=1 counts the exponent-255 recompute lanes by op
++ * and operand class, call site and word (kz3_spu_xr_note in spu_drain.c; one summary every 2^20 lanes). Off: one
++ * well-predicted load on the cold path only. */
++extern int g_kz3_xr_stats;
++void kz3_spu_xr_note(int op, unsigned m, const uint32_t* a, const uint32_t* b, const uint32_t* c, const uint32_t* r,
++                     const void* ra);
+ /* Bit i set when word i of a, b or c has biased exponent 255 (spu__xr_mask(a) | spu__xr_mask(b) | spu__xr_mask(c)). */
+ static inline unsigned spu__xr_mask3(u128 a, u128 b, u128 c) {
+ #if defined(__SSE2__)
+@@ -256,8 +262,9 @@
+ #endif
+ }
+ /* The lanes of r selected by m, recomputed exactly (the expressions of the 1071 macros, x = a lane, y = b lane). */
+-SPU_XR_COLD u128 spu__xr_fix(u128 r, u128 a, u128 b, unsigned m, int op, int imm) {
++static inline u128 spu__xr_fix_ra(u128 r, u128 a, u128 b, unsigned m, int op, int imm, const void* ra) {
+     if (!g_kz3_spu_xr) return r;
++    if (__builtin_expect(g_kz3_xr_stats, 0)) kz3_spu_xr_note(op, m, a._u32, b._u32, 0, r._u32, ra);   /* patch 1088 */
+     for (int i = 0; i < 4; i++) {
+         if (!(m >> i & 1)) continue;
+         const uint32_t x = a._u32[i], y = b._u32[i];
+@@ -281,6 +288,9 @@
+     }
+     return r;
+ }
++SPU_XR_COLD u128 spu__xr_fix(u128 r, u128 a, u128 b, unsigned m, int op, int imm) {
++    return spu__xr_fix_ra(r, a, b, m, op, imm, __builtin_return_address(0));
++}
+ /* KZ3 patch 1082 (spu round 65): the recompute is called with vector arguments. A u128 argument (a union of integer and
+  * float arrays) is passed in two general registers on SysV x86-64 and by a stack copy on Windows x64; the compiler
+  * built that argument on the inlined op's main path (result stored to the stack and reloaded into rdi/rsi before the
+@@ -290,7 +300,7 @@
+ #if defined(__SSE2__)
+ SPU_XR_COLD __m128 spu__xr_fixv(__m128 r, __m128 a, __m128 b, unsigned m, int op, int imm) {
+     u128 R, A, B; memcpy(&R, &r, 16); memcpy(&A, &a, 16); memcpy(&B, &b, 16);
+-    R = spu__xr_fix(R, A, B, m, op, imm);
++    R = spu__xr_fix_ra(R, A, B, m, op, imm, __builtin_return_address(0));
+     memcpy(&r, &R, 16); return r;
+ }
+ #  define SPU_XR_RET(m, r, a, b, op, imm) do { const unsigned _xm = (m); \
+@@ -641,6 +651,11 @@
+         double sv[4]; _mm_storeu_pd(sv, sl); _mm_storeu_pd(sv + 2, sh);
+         kz3_spu_fma_note(sv, ftz);
+     }
++    if (__builtin_expect(g_kz3_xr_stats, 0)) {   /* patch 1088 */
++        u128 a, b, c; memcpy(&a, &av, 16); memcpy(&b, &bv, 16); memcpy(&c, &cv, 16);
++        const unsigned xm = spu__xr_mask3(a, b, c);
++        if (xm) kz3_spu_xr_note(SPU_XR_FMA | negb << 4 | negc << 5, xm, a._u32, b._u32, c._u32, 0, __builtin_return_address(0));
++    }
+     return spu__fma4_refv(av, bv, cv, negb, negc, cgm);
+ }
+ SPU_HOT u128 spu__fma4(u128 a, u128 b, u128 c, int negb, int negc) {

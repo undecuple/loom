@@ -1,0 +1,18 @@
+# The patch series on the pinned ps3recomp commit, in order (pin_series.py --series, --dir loom=lift/ppu/patches).
+# Each holds only its hunks in files.txt; the runtime parts of the original patches are left out.
+loom 1018-ppu-lifter-host-overrides.patch
+loom 1091-ppu-inline-guest-loads.patch
+loom 1111-ppu-raw-stores-spu-coherent.patch
+loom 1115-ppu-trampoline-teb-slot-and-profiler-threads.patch
+loom 1116-ppu-setjmp-longjmp-host-frames.patch
+loom 1163-ppu-lifter-fp-nan-first.patch
+loom 1165-ppu-lifter-ctx-restrict-switch.patch
+loom 1166-win64-frameless-longjmp-without-crt.patch
+loom 1173-ppu-vmx-sse-helper.patch
+loom 1176-ppu-acc-fast-raw16-inline.patch
+loom 2082-ppu-store-note-local-window.patch
+loom 2219-tex-gen-skip-tracked-writers.patch
+loom 2236-ppu-main-thread-cost.patch
+loom 2245-ppu-vmx-wide-vr-stores.patch
+loom 3004-ppu-lifter-jump-table-hints.patch
+loom 3005-ppu-lifter-stable-chunks-overrides-header.patch

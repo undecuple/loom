@@ -1,0 +1,48 @@
+Dispatch state that was thread-local (the pending cross-function transfer, the recent-hop and drain-step rings, the
+MFC engine pointer) becomes fields of the spu_context. On MinGW, where thread-locals are emulated, each access was a
+call plus a table lookup, and they are touched several times per trampoline hop and per channel access. A context is
+pinned to one host thread and a nested run uses its own context, so per-context state means the same thing. Rebased
+over upstream's per-context slot list and its drain refactor, which keeps its history ring per context.
+
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+index c5ccbec7..2db41f21 100644
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -329,6 +329,18 @@ typedef struct spu_context {
+      * persistent workload-module image adopted at LS 0xA00, re-applied at
+      * dispatch after a call-bracket image restore. */
+     uint32_t host_depth;
++    /* KZ3 patch 1017: dispatch state that used to be thread-local. MinGW GCC has
++     * only emulated TLS (every access is a call to __emutls_get_address plus a
++     * table lookup), and these are touched several times per trampoline hop and
++     * per MFC channel access: 15-30 % of each SPU host thread's time in KZ3's
++     * movies. A context is pinned to one host thread, and a nested run on the same
++     * thread uses its own context, so per-context state means the same thing. */
++    void   (*tramp_fn)(struct spu_context*);  /* pending cross-function transfer */
++    uint32_t pch_ring[8];                     /* last trampoline-hop PCs */
++    unsigned pch_n;
++    uint32_t recent_pc[32];                   /* last drain steps ([pm-end]) */
++    unsigned recent_n;
++    void*    mfc_cache;                       /* this context's MFC engine */
+ 
+     /* Trampoline steps taken since this context started running. Only needed
+      * to tell a job's INITIAL entry at LS 0 from a later return to LS 0, which
+@@ -867,13 +879,15 @@ void spu_indirect_branch(spu_context* ctx);
+ 
+ /* Pending cross-function transfer target; NULL when none. Thread-local: each
+  * spu_context is pinned to one host thread for its lifetime. */
+-extern SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
++/* KZ3 patch 1017: a field of the context (was thread-local, see tramp_fn). Every
++ * user (runtime and lifted code) has its spu_context* in scope as `ctx`. */
++#define g_spu_trampoline_fn ((ctx)->tramp_fn)
+ 
+ /* Ring of the last PCs this SPU thread executed, for the unlifted-branch
+  * report. The dispatcher records indirect branches; SPU_DRAIN records every
+  * trampoline hop, which is the one that actually precedes a bad branch. */
+-extern SPU_THREAD_LOCAL uint32_t g_spu_pch[8];
+-extern SPU_THREAD_LOCAL unsigned g_spu_pch_n;
++#define g_spu_pch   ((ctx)->pch_ring)
++#define g_spu_pch_n ((ctx)->pch_n)
+ 
+ /* Central per-transfer hooks (stubbed in spu_drain.c until their milestones). */
+ void yz_lockstep_tick(spu_context* ctx);             /* round-robin token gate */

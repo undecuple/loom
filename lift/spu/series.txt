@@ -1,0 +1,40 @@
+# The patch series on the pinned ps3recomp commit, in order (lift/ppu/pin_series.py --series, --dir loom=lift/spu/patches).
+# Each holds only its hunks in files.txt; the runtime parts of the original patches are left out. These are every patch
+# of the frozen KZ3 port's series that touches a carried file, in that series' order, then Loom's own (9000).
+loom 1000-spu-keep-series-helpers-revert-pr287.patch
+loom 1017-spu-dispatch-state-in-context-no-emutls.patch
+loom 1035-spu-hot-helpers-inline.patch
+loom 1038-spu-fastcg-byteperm-fma4.patch
+loom 1039-spu-inline-dispatch-hooks.patch
+loom 1040-spu-fma-flush-to-zero.patch
+loom 1041-spu-shufb-host-order.patch
+loom 1052-spu-event-status-atomic-raise-ack.patch
+loom 1068-spu-pm-end-ring-256-event-marks.patch
+loom 1071-spu-extended-range-single-lanes.patch
+loom 1079-spu-float-inline-and-main-thread-profile.patch
+loom 1082-spu-helper-fast-paths.patch
+loom 1088-spu-xr-stats-probe.patch
+loom 1089-spu-xr-quick-lanes.patch
+loom 1096-spu-direct-hops.patch
+loom 1097-spu-codegen-hop-return.patch
+loom 1098-spu-ib-guess.patch
+loom 1099-spu-sysv-abi.patch
+loom 1100-spu-ls-wws-gates.patch
+loom 1102-spu-read-mostly-gate-lines.patch
+loom 1105-spu-float-result-mask.patch
+loom 1106-spu-fma-odd-test.patch
+loom 1107-spu-ls-gated-out-of-line.patch
+loom 1108-spu-shufb-hoisted-decode.patch
+loom 1110-spu-lr-last-check-snapshot.patch
+loom 1118-upstream-pr445-ls-diag-gate.patch
+loom 1120-upstream-pr434-posix-setjmp.patch
+loom 1124-upstream-pr481-dispatch-cache-in-context.patch
+loom 1131-spu-vector-fi-frest-shifts.patch
+loom 1132-spu-vector-mpy-clz-logic.patch
+loom 1133-spu-byteperm-slow-loop-out-of-line.patch
+loom 1134-spu-vector-fi-exponent-255.patch
+loom 1162-spu-sse-absdb-avgb.patch
+loom 1166-win64-frameless-longjmp-without-crt.patch
+loom 1167-spu-gates-strong-once.patch
+loom 1180-spu-ctx-sink.patch
+loom 9000-loom-policy-module-wording.patch

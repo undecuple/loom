@@ -1,0 +1,47 @@
+On MinGW, where thread-locals are emulated, the lifted code can reach the trampoline pointer it reads after every
+lifted call through a pointer cached in one Windows TEB TLS slot instead of a call to __emutls_get_address. Off by
+default; -DPPU_TRAMP_TEB=1 builds it. Other hosts are unchanged.
+
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index 441b6e3..81aac8e 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -650,6 +650,38 @@ extern "C" void ps3_hle_call(unsigned int nid, ppu_context* ctx);
+  * PPU_THREAD_LOCAL comes from ppu_recomp.h, included above. */
+ extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
+ 
++/* KZ3 patch 1115 (spu round 100): on MinGW (emulated TLS: every g_trampoline_fn access was a call to
++ * __emutls_get_address, after every lifted call) the generated code reaches this thread's g_trampoline_fn
++ * through a pointer cached in one Windows TLS slot of the TEB (gs:[0x1480 + 8 * index]): two loads, no call.
++ * The storage stays the TLS variable itself, so runtime code that names it directly sees the same value
++ * (same per-thread semantics). A thread whose slot is still empty, or a process without the fast path
++ * (KZ3_TRAMP_TEB=0, no slot below 64, the self-check failed), takes ppu_tramp_ref_slow(), which returns
++ * &g_trampoline_fn and fills the slot. Default off (the old code); -DPPU_TRAMP_TEB=1 builds this path. */
++#ifndef PPU_TRAMP_TEB   /* spu round 101: default off (round 100 A/B: no gain beyond noise); -DPPU_TRAMP_TEB=1 on */
++#  if defined(_WIN32) && defined(__GNUC__) && !defined(_MSC_VER) && defined(__x86_64__)
++#    define PPU_TRAMP_TEB 0
++#  else
++#    define PPU_TRAMP_TEB 0
++#  endif
++#endif
++#if PPU_TRAMP_TEB
++#ifndef PPU_TRAMP_GS_LOAD   /* the TEB read (a host test supplies an emulated TEB) */
++#  define PPU_TRAMP_GS_LOAD(o, p) __asm__("movq %%gs:(%1), %0" : "=r"(p) : "r"(o))
++#endif
++extern "C" unsigned g_ppu_tramp_slot;   /* TEB byte offset of the slot, 0 = no fast path */
++extern "C" void (**ppu_tramp_ref_slow(void))(void*);
++static inline __attribute__((always_inline)) void (**ppu_tramp_ref(void))(void*) {
++    const unsigned long long o = g_ppu_tramp_slot;
++    if (__builtin_expect(o != 0, 1)) {
++        void* p;
++        PPU_TRAMP_GS_LOAD(o, p);
++        if (__builtin_expect(p != 0, 1)) return (void (**)(void*))p;
++    }
++    return ppu_tramp_ref_slow();
++}
++#define g_trampoline_fn (*ppu_tramp_ref())
++#endif
++
+ /* Drain pending trampolines after any call that might set g_trampoline_fn.
+  * Converts cross-fragment fallthrough chains into iterative loops. */
+ #define DRAIN_TRAMPOLINE(ctx) do { \\
