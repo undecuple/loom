@@ -17,17 +17,21 @@ archives past 4 GB work; blocks are read one at a time, so memory stays at a few
 Everything is bounds-checked against the file: a short, malformed or inconsistent archive is a PsarcError, never a
 crash or a read outside the file. Encrypted archives are refused with what to supply instead: an encrypted TOC (flag
 4), or an EDAT/SDAT ("NPD") or SELF ("SCE") container instead of a PSARC. Nothing here decrypts or holds keys.
-Extraction writes only inside DEST, refuses names with "..", empty or absolute-after-strip parts, and never follows
-or writes links. build() writes a synthetic archive for tests.
+Extraction writes only inside DEST, refuses names with "..", empty parts or a NUL, and never writes through a link
+inside it. build() writes a synthetic archive for tests.
 Origin: written for Loom (MIT); the reading approach follows rc-godot tooling/tools/psarc_toc.py
 (5832fca) and the synthetic builder its synthetic.py, both rewritten with bounds checks and streaming.
 """
 import argparse
+import contextlib
 import fnmatch
 import hashlib
+import itertools
 import json
 import lzma
 import os
+import re
+import secrets
 import struct
 import sys
 import zlib
@@ -37,6 +41,15 @@ HEADER = struct.Struct(">4sHH4sIIIII")
 FLAG_IGNORECASE, FLAG_ABSOLUTE, FLAG_ENCRYPTED = 1, 2, 4
 CONTAINERS = ((b"NPD\x00", "an encrypted EDAT/SDAT (NPD header)"), (b"SCE\x00", "an encrypted SELF (SCE header)"))
 MAX_BLOCK = 1 << 26
+MAX_MANIFEST = 1 << 24
+MAX_NAME = 4096
+MAX_LZMA_MEMORY = 1 << 27  # for a block: a dictionary of up to MAX_BLOCK, and the decoder's own needs
+# What Windows doesn't take as a plain name: a drive or stream (:), wildcards, control characters, a device, and a
+# dot or space at the end, which it drops.
+WINDOWS_NAME = re.compile(
+    r'[:*?"<>|\x00-\x1f]|[. ]$|'
+    r'^(con|prn|aux|nul|(com|lpt)[1-9¹²³]|conin\$|conout\$) *(\.|$)',
+    re.IGNORECASE)
 
 
 class PsarcError(ValueError):
@@ -100,27 +113,41 @@ class Archive:
         table_end = HEADER.size + self.count * self.entry_size
         if not table_end <= self.toc_length <= self.file_size:
             raise PsarcError(f"{self.path}: the table of contents does not fit the file")
-        toc = self.stream.read(self.toc_length - HEADER.size)
-        if len(toc) != self.toc_length - HEADER.size:
-            raise PsarcError(f"{self.path}: truncated table of contents")
-        self.width = block_width(self.block_size)
-        raw_sizes = toc[self.count * self.entry_size:]
-        self.blocks = [int.from_bytes(raw_sizes[k:k + self.width], "big")
-                       for k in range(0, len(raw_sizes) - self.width + 1, self.width)]
+        toc = self.stream.read(self.count * self.entry_size)
         self.entries = []
-        for i in range(self.count):
+        for i in range(len(toc) // self.entry_size):
             e = toc[i * self.entry_size:i * self.entry_size + 30]
             entry = Entry(i, e[:16], struct.unpack(">I", e[16:20])[0], int.from_bytes(e[20:25], "big"),
                           int.from_bytes(e[25:30], "big"))
+            if entry.offset < self.toc_length:  # before the block table is read, which a wrong length could make huge
+                raise PsarcError(f"{self.path}: entry {i} lies outside the file's data")
+            self.entries.append(entry)
+        raw_sizes = self.stream.read(self.toc_length - table_end)
+        if len(toc) + len(raw_sizes) != self.toc_length - HEADER.size:
+            raise PsarcError(f"{self.path}: truncated table of contents")
+        self.width = block_width(self.block_size)
+        self.blocks = [int.from_bytes(raw_sizes[k:k + self.width], "big")
+                       for k in range(0, len(raw_sizes) - self.width + 1, self.width)]
+        ends = [0, *itertools.accumulate(size or self.block_size for size in self.blocks)]  # entries may share blocks
+        for i, entry in enumerate(self.entries):
             needed = -(-entry.size // self.block_size)
             if entry.first_block + needed > len(self.blocks):
                 raise PsarcError(f"{self.path}: entry {i} runs past the block table")
-            stored = sum(self.blocks[entry.first_block + k] or self.block_size for k in range(needed))
-            if entry.offset < self.toc_length or entry.offset + stored > self.file_size:
+            stored = ends[entry.first_block + needed] - ends[entry.first_block]
+            if entry.offset + stored > self.file_size:
                 raise PsarcError(f"{self.path}: entry {i} lies outside the file")
-            self.entries.append(entry)
         self.entries[0].name = ""
-        names = self.read(0).decode("utf-8", "replace").replace("\r\n", "\n").split("\n")
+        if self.entries[0].size > MAX_MANIFEST:
+            raise PsarcError(f"{self.path}: a manifest of {self.entries[0].size} bytes is not supported")
+        manifest = self.read(0)
+        lines = manifest.count(b"\n") + 1
+        if not self.count - 1 <= lines <= self.count:  # before each becomes a string
+            raise PsarcError(f"{self.path}: the manifest names {lines} entries, the table has {self.count - 1}")
+        names = manifest.replace(b"\r\n", b"\n").split(b"\n")
+        longest = max(map(len, names))
+        if longest > MAX_NAME:
+            raise PsarcError(f"{self.path}: an entry name of {longest} bytes is not supported")
+        names = [name.decode("utf-8", "replace") for name in names]
         if names and names[-1] == "" and len(names) == self.count:
             names.pop()
         if len(names) != self.count - 1:
@@ -156,14 +183,20 @@ class Archive:
     def _inflate(self, raw, real):
         try:
             if self.compression == "zlib":
-                out = zlib.decompress(raw)
+                d = zlib.decompressobj()
+                out = d.decompress(raw, real + 1)
             else:
-                d = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE)
+                d = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE, memlimit=MAX_LZMA_MEMORY)
                 out = d.decompress(raw, max_length=real + 1)
-                if not d.eof:
-                    raise PsarcError("a truncated LZMA block")
         except (zlib.error, lzma.LZMAError) as exc:
+            if "Memory usage limit" in str(exc):
+                raise PsarcError(f"{self.path}: an LZMA block needs more than {MAX_LZMA_MEMORY >> 20} MiB to unpack "
+                                 "(its dictionary size)") from None
             raise PsarcError(f"{self.path}: a block does not decompress ({exc})") from None
+        if len(out) > real:  # stopped there: a small block can unpack to a thousand times its size
+            raise PsarcError(f"{self.path}: a block decodes to more than {real} bytes")
+        if not d.eof:
+            raise PsarcError(f"{self.path}: a truncated {self.compression} block")
         if len(out) != real:
             raise PsarcError(f"{self.path}: a block decodes to {len(out)} bytes, expected {real}")
         return out
@@ -177,6 +210,9 @@ class Archive:
         while done < want:
             real = min(self.block_size, entry.size - done)
             stored = self.blocks[block] or self.block_size
+            if stored > 2 * self.block_size + 1024:  # a block that doesn't get smaller is stored as it is
+                raise PsarcError(f"{self.path}: block {block} takes {stored} bytes, for a block size of "
+                                 f"{self.block_size}")
             self.stream.seek(position)
             raw = self.stream.read(stored)
             if len(raw) != stored:
@@ -197,18 +233,33 @@ class Archive:
                 "duplicate_names": len(self.duplicates)}
 
 
-def safe_relative(name):
+def safe_relative(name, windows=os.name == "nt"):
     parts = name.replace("\\", "/").lstrip("/").split("/")
-    if not name or any(p in ("", ".", "..") for p in parts):
+    if (not name or "\0" in name or any(p in ("", ".", "..") for p in parts)
+            or windows and any(map(WINDOWS_NAME.search, parts))):
         raise PsarcError(f"refusing the entry name {name!r}")
     return parts
+
+
+def is_link(path):
+    """A symbolic link, or a Windows junction (Python 3.12 and later can tell)."""
+    return os.path.islink(path) or getattr(os.path, "isjunction", lambda _: False)(path)
+
+
+def file_id(path):
+    """What tells a file from another, whatever its name; None if there is none, or the disk has no file numbers."""
+    try:
+        status = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    return (status.st_dev, status.st_ino) if status.st_ino else None
 
 
 def extract(archive, dest, only=(), hashes=None):
     """Write the selected entries under dest; returns [(name, size, sha256)]."""
     real_dest = os.path.realpath(dest)
     os.makedirs(real_dest, exist_ok=True)
-    out = []
+    out, written = [], {}
     first = {id(e) for e in archive.by_name.values()}
     for entry in archive.entries[1:]:
         if id(entry) not in first:
@@ -219,19 +270,32 @@ def extract(archive, dest, only=(), hashes=None):
         folder = real_dest
         for part in parts[:-1]:
             folder = os.path.join(folder, part)
-            if os.path.islink(folder):
+            if is_link(folder):
                 raise PsarcError(f"refusing to write through the link {folder}")
             os.makedirs(folder, exist_ok=True)
         target = os.path.join(folder, parts[-1])
-        if os.path.islink(target):
+        if is_link(target):
             raise PsarcError(f"refusing to write through the link {target}")
+        earlier = written.get(target) or written.get(file_id(target))  # "a" and "/a", or "a" and "A" on some disks
+        if earlier:
+            raise PsarcError(f"refusing the entry name {entry.name!r}: it is the same file as {earlier!r}")
         digest = hashlib.sha256()
-        temp = target + ".part"
-        with open(temp, "wb") as stream:
-            for chunk in archive.chunks(entry):
-                digest.update(chunk)
-                stream.write(chunk)
-        os.replace(temp, target)
+        temp = os.path.join(folder, f".{secrets.token_hex(16)}.part")
+        made = False
+        try:
+            with open(temp, "xb") as stream:  # "x": a new file, never one or a link that is already there
+                made = True
+                for chunk in archive.chunks(entry):
+                    digest.update(chunk)
+                    stream.write(chunk)
+            os.replace(temp, target)
+        except BaseException as error:  # an interrupt too, before the file is made or after it is renamed
+            if made or not isinstance(error, FileExistsError):  # that one is not extract()'s own
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(temp)
+            raise
+        written[target] = written[file_id(target)] = entry.name
+        written.pop(None, None)
         out.append((entry.name, entry.size, digest.hexdigest()))
     if hashes:
         with open(hashes, "w", encoding="utf-8") as stream:
@@ -316,6 +380,9 @@ def main(argv=None):
         return 1
     except (PsarcError, OSError) as exc:
         print(f"psarc: {exc}", file=sys.stderr)
+        return 2
+    except MemoryError:
+        print("psarc: not enough memory", file=sys.stderr)
         return 2
     return 0
 

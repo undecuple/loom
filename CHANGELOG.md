@@ -10,6 +10,52 @@ lists each ID with the paths it touched, the test that covers it, its must-fail 
 The short commit IDs and PR numbers in brackets are from Loom's development history. The public repository holds one
 commit per release, so they don't resolve there; they are kept to trace each change.
 
+## 0.2.1 - 2026-12-23
+
+A security fix for the PSARC reader, `pack/psarc/psarc.py`. Nothing else changed since 0.2.0.
+
+**Who should update:** everyone who extracts archives with `psarc.py extract` or calls `extract()` from Python, above
+all on Windows, with archives from someone else, or into a folder others can write to. Ports that only list or read
+archives gain the limits on memory and time. 0.1.0 and 0.2.0 have the faults.
+
+### Security
+
+- **Extraction could write a file outside the chosen folder**, with the rights of the user who ran it. On Windows an
+  entry name in the archive was enough. On any system a link already in the folder could lead there. `extract` now
+  refuses names that Windows reads as something other than a plain file name, and writes each file first as a new one
+  with a random name, never through a link that is already there.
+- **A damaged or crafted archive could take far more memory or time than its size suggests**, or end in a traceback.
+  What an archive claims is now checked before it is read, a block is unpacked no further than its place in the entry
+  holds, an LZMA block gets at most 128 MiB, and opening takes time in proportion to the archive's size. Running out of
+  memory ends with exit 2.
+
+### What a port will notice
+
+- **psarc.py extract** no longer loses an entry without a word: a temporary file can't take another entry's place, and
+  an archive with two different names for one file is refused (exit 2). The later one replaced the earlier, with exit 0.
+  On a disk that ignores case, two names that differ only in case count as one file.
+- **psarc.py extract** removes the half-written file when an entry is damaged, the disk is full or the run is
+  interrupted, and keeps an older file of that name.
+- **psarc.py extract** refuses an entry name with a NUL byte, exit 2.
+- **New limits**, each an error with exit 2: 128 MiB of memory for an LZMA block, 16 MiB for the manifest, 4,096 bytes
+  for a name, and twice the block size plus 1 KiB for a stored block.
+- **An archive that 0.2.0 read correctly should read the same.** 0.2.0's reader and this one were compared on the main
+  data archive of one retail game (about 7 GB, 3,950 entries): `info` and `list` gave the same output, and four
+  extracted files were the same. No limit was reached.
+
+### Changes
+
+- **psarc.py:** its tests now refuse each kind of damage for its own reason, and cover the manifest's forms, longer
+  entry rows, extracted names and every command-line option.
+
+### Known limits
+
+- `extract` and `cat` have no limit on the total they write, and an archive can hold far more data than its own size.
+  Check `list` first when you don't know where an archive comes from.
+- The Windows name rules are tested as rules, under Linux, not on Windows. Python before 3.12 can't tell a Windows
+  junction from a folder, so a junction already in the destination is not refused there.
+- `extract` does not guard against another program that changes the destination while it runs.
+
 ## 0.2.0 - 2026-12-21
 
 Fixes for 14 of the review's 16 findings, edge-by-edge lift coverage, exact fatal-line reading in import_status, a
