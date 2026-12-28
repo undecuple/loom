@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Key and decryption-code scrub gate (standard library only).
 
-    python3 ci/guards/scrub.py [--root DIR] [--walk] [--allow FILE] [--extra FILE]
+    python3 ci/guards/scrub.py [--root DIR] [--walk] [--allow FILE] [--extra FILE] [--public [--words FILE]]
 
 Route B builds take the player's already-decrypted files: no keys or key handling in any repository or build tool.
 This gate enforces that on a work tree (git's tracked plus untracked-not-ignored files) or, with --walk, on every
@@ -16,18 +16,25 @@ Fails when a tree holds anything that looks like key material or decryption code
   C  key-shaped constants in every text file: a run of exactly 32 or 64 hex digits (128- and 256-bit values) or
      16 and more byte literals in a row. A 64-digit run on a line that says it is a SHA-256, and a 32-digit run on
      a line that says MD5, are hashes, not keys, and pass.
-  W  with --public only: internal wording in any text file (code and documentation) of a tree that will be public:
-     the upper-case initials of a project manager, decision-box wording, numbered host and lane names, coordinator
-     session names (<name>-coord), and private machine and tool names. Matching ignores case except for the
-     initials, so a `pm` field (a policy module) passes. Plain words like lane, session and box pass: they have ordinary meanings in code.
+  W  with --public only: private wording in any text file (code and documentation) or any file path (file and folder
+     names) of a tree that will be public.
+     The words are not in this file or anywhere in the tree: they are read from a list kept outside it (below).
 Documentation (*.md) gets N and C only (and W with --public): it has to be able to name what was left out.
 
-The patterns are assembled from fragments, so this file does not trip its own gate. Exceptions go in an allow file,
-one per line, each with a reason:  RULE  PATH_GLOB [removed-lines]  # reason  (RULE is N, K, D, C or W). With
-removed-lines, the exception covers only a patch's removed lines (starting with one "-", not "---"), so anything a
-patch adds is still checked. A line without a reason is an error. Extra patterns for one repository (its own tool names, for example) go in an extra file, same layout:
-RULE  REGEX  # reason  (RULE is N, K or D; N matches file names, K and D lines of code; case-insensitive). The gate
-prints one line per finding and exits 1 when there is any, 0 when the tree is clean, 2 on bad usage.
+The N, K and D patterns are assembled from fragments, so this file does not trip its own gate. Exceptions go in an
+allow file, one per line, each with a reason:  RULE  PATH_GLOB [removed-lines]  # reason  (RULE is N, K, D, C or W).
+With removed-lines, the exception covers only a patch's removed lines (starting with one "-", not "---"), so anything
+a patch adds is still checked. A line without a reason is an error. Extra patterns for one repository (its own tool
+names, for example) go in an extra file, same layout: RULE  REGEX  # reason  (RULE is N, K or D; N matches file names,
+K and D lines of code; case-insensitive).
+
+The private-word list of --public: one  REGEX  # reason  per line, case-insensitive ((?-i:...) for exact case), blank
+lines and lines starting with # skipped. It is the file --words names, else $LOOM_PRIVATE_WORDS, else
+$XDG_CONFIG_HOME/loom/private-words.txt (~/.config without XDG_CONFIG_HOME). It must lie outside the scanned tree.
+With --public, a list that is missing, empty, unreadable or has a bad line is an error: nothing passes unchecked.
+
+The gate prints one line per finding and exits 1 when there is any, 0 when the tree is clean, 2 on bad usage or no
+usable private-word list.
 """
 import argparse
 import fnmatch
@@ -86,18 +93,6 @@ CIPHER_CODE = [re.compile(p, re.I) for p in (
 )]
 CIPHER_CODE[3] = re.compile(r"\b[a-z]+" + _D.capitalize() + r"\w*")  # camelCase, case-sensitive
 
-# Internal wording (--public): built from fragments so this file passes its own gate.
-_HOST = "ho" + "st"
-INTERNAL_WORDS = [re.compile(r"\bP" + r"M\b")] + [re.compile(p, re.I) for p in (
-    r"\bdecision bo" + r"x(es)?\b",
-    r"\b" + _HOST + r" ?[12]\b",
-    r"\bla" + r"ne ?2\b",
-    r"\b[a-z0-9]+-coo" + r"rd\b",
-    r"\b(ite" + r"kso|card" + r"board|bis" + r"cuit|pea" + r"ch)\b",
-    r"\bshared-" + r"docs\b",
-    r"\bgp" + r"uq\b",
-)]
-
 HEX32 = re.compile(r"(?<![0-9A-Fa-f])(?:0x)?[0-9A-Fa-f]{32}(?![0-9A-Fa-f])")
 HEX64 = re.compile(r"(?<![0-9A-Fa-f])(?:0x)?[0-9A-Fa-f]{64}(?![0-9A-Fa-f])")
 BYTE_LIST = re.compile(r"(?:0x[0-9A-Fa-f]{2}\s*,\s*){15}0x[0-9A-Fa-f]{2}\b")
@@ -155,6 +150,45 @@ def load_extra(path):
     return extra
 
 
+def words_path(arg=None):
+    """Where the private-word list of --public is: arg, else LOOM_PRIVATE_WORDS, else the user's config folder."""
+    if arg is not None:
+        return arg
+    env = os.environ.get("LOOM_PRIVATE_WORDS")
+    if env:
+        return env
+    config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(config, "loom", "private-words.txt")
+
+
+def load_words(arg, root):
+    """The patterns of rule W, from lines 'REGEX  # reason' of the list at words_path(arg). Raises ValueError when
+    there is no such file, when it lies inside the scanned tree at root, when a line is bad or when it holds no
+    pattern, so a public scan can't pass without its words. Messages never quote a line of the list."""
+    path = words_path(arg)
+    if not os.path.isfile(path):
+        raise ValueError(f"--public: no private-word list at {path!r} (--words FILE or LOOM_PRIVATE_WORDS)")
+    real, top = os.path.realpath(path), os.path.realpath(root)
+    if os.path.commonpath([real, top]) == top:
+        raise ValueError(f"--public: keep the private-word list outside the scanned tree: {path}")
+    words = []
+    with open(path, encoding="utf-8-sig") as f:  # -sig: a byte order mark would spoil the first pattern
+        for n, line in enumerate(f, 1):
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            body, _, why = s.partition(" #")
+            if not body.strip() or not why.strip():
+                raise ValueError(f"{path}:{n}: expected 'REGEX  # reason'")
+            try:
+                words.append(re.compile(body.strip(), re.I))
+            except re.error:
+                raise ValueError(f"{path}:{n}: bad pattern") from None
+    if not words:
+        raise ValueError(f"--public: the private-word list {path} is empty")
+    return words
+
+
 def removed_line(line):
     """A patch's removed line: one "-" at the start, not the "---" file header."""
     return line.startswith("-") and not line.startswith("---")
@@ -166,8 +200,8 @@ def allowed(allow, rule, rel, line=None):
                for r, g, scope in allow)
 
 
-def scan_text(rel, text, kind, extra=None, public=False):
-    """Findings in one file's text: [(rule, line_no, excerpt)]."""
+def scan_text(rel, text, kind, extra=None, private=()):
+    """Findings in one file's text: [(rule, line_no, excerpt)]. private: rule W's patterns (load_words)."""
     extra = extra or {}
     words = KEY_WORDS + extra.get("K", [])
     cipher = CIPHER_CODE + extra.get("D", [])
@@ -197,12 +231,11 @@ def scan_text(rel, text, kind, extra=None, public=False):
             if m:
                 out.append(("C", n, m.group(0)[:24] + "..."))
                 break
-        if public:
-            for rx in INTERNAL_WORDS:
-                m = rx.search(line)
-                if m:
-                    out.append(("W", n, m.group(0)))
-                    break
+        for rx in private:
+            m = rx.search(line)
+            if m:
+                out.append(("W", n, m.group(0)))
+                break
     return out
 
 
@@ -215,7 +248,7 @@ def classify(rel):
     return "other"
 
 
-def scan_files(root, rels, allow=(), extra=None, public=False):
+def scan_files(root, rels, allow=(), extra=None, private=()):
     extra = extra or {}
     names = FORBIDDEN_NAMES + extra.get("N", [])
     findings = []
@@ -224,6 +257,11 @@ def scan_files(root, rels, allow=(), extra=None, public=False):
         for rx in names:
             if rx.search(base) and not allowed(allow, "N", rel):
                 findings.append(("N", rel, 0, base))
+                break
+        for rx in private:  # W on the path too: a file or folder name is public
+            m = rx.search(rel)
+            if m and not allowed(allow, "W", rel):
+                findings.append(("W", rel, 0, m.group(0)))
                 break
         path = os.path.join(root, rel)
         if not os.path.isfile(path) or os.path.islink(path):
@@ -235,7 +273,7 @@ def scan_files(root, rels, allow=(), extra=None, public=False):
         kind = classify(rel)
         text = data.decode("utf-8", errors="replace")
         lines = text.splitlines()
-        for rule, n, ex in scan_text(rel, text, "code" if kind in ("code", "other") else "doc", extra, public):
+        for rule, n, ex in scan_text(rel, text, "code" if kind in ("code", "other") else "doc", extra, private):
             if not allowed(allow, rule, rel, lines[n - 1] if 0 < n <= len(lines) else None):
                 findings.append((rule, rel, n, ex))
     return findings
@@ -259,9 +297,15 @@ def walk_files(root):
     return out
 
 
+def summary(files, findings, private):
+    """The result line; a public scan says how many patterns it looked for."""
+    words = f", {len(private)} private-word patterns" if private else ""
+    return f"scrub: {files} files, {findings} findings{words}: {'FAIL' if findings else 'PASS'}"
+
+
 def report(findings):
     names = {"N": "forbidden file name", "K": "key identifier", "D": "decryption code", "C": "key-shaped constant",
-             "W": "internal wording"}
+             "W": "private wording"}
     return [f"SCRUB {rule} {rel}:{n}: {names[rule]}: {ex}" for rule, rel, n, ex in findings]
 
 
@@ -272,7 +316,9 @@ def main(argv=None):
     ap.add_argument("--allow", help="exceptions: RULE PATH_GLOB  # reason")
     ap.add_argument("--extra", help="extra patterns: RULE REGEX  # reason")
     ap.add_argument("--public", action="store_true",
-                    help="also fail on internal wording (rule W), for a tree that will be public")
+                    help="also fail on private wording (rule W), for a tree that will be public")
+    ap.add_argument("--words", help="the private-word list of --public, outside the tree (default: LOOM_PRIVATE_WORDS, "
+                                    "else ~/.config/loom/private-words.txt)")
     args = ap.parse_args(argv)
     root = os.path.abspath(args.root)
     if not os.path.isdir(root):
@@ -282,7 +328,11 @@ def main(argv=None):
         if path and not os.path.isfile(path):
             print(f"scrub: {path}: no such file", file=sys.stderr)
             return 2
+    if args.words is not None and not args.public:
+        print("scrub: --words is only used with --public", file=sys.stderr)
+        return 2
     try:
+        private = load_words(args.words, root) if args.public else []
         allow = load_allow(args.allow)
         extra = load_extra(args.extra)
         files = walk_files(root) if args.walk else git_files(root)
@@ -292,10 +342,10 @@ def main(argv=None):
     except subprocess.CalledProcessError as e:
         print(f"scrub: cannot list files ({e}); use --walk", file=sys.stderr)
         return 2
-    findings = scan_files(root, files, allow, extra, args.public)
+    findings = scan_files(root, files, allow, extra, private)
     for line in report(findings):
         print(line)
-    print(f"scrub: {len(files)} files, {len(findings)} findings: {'FAIL' if findings else 'PASS'}")
+    print(summary(len(files), len(findings), private))
     return 1 if findings else 0
 
 

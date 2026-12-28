@@ -20,8 +20,9 @@ same way, was read as a reference only. No RPCS3 code is used.
 
 The frsqest table in runtime/spu/spu_helpers.h (spu_frsqest_fraction_lut[64]) holds the 64 values of the SPU's
 reciprocal square root estimate table, and its frest table (spu_frest_fraction_lut[32]) the 32 values of the SPU's
-reciprocal estimate table, that RPCS3 (https://github.com/RPCS3/rpcs3) measured on hardware. They are values only, as
-upstream carries them; no RPCS3 code is used (RPCS3's code is GPL-2.0).
+reciprocal estimate table. They are the values of the same-named tables in RPCS3's rpcs3/Emu/Cell/SPUThread.cpp
+(https://github.com/RPCS3/rpcs3, GPL-2.0), which upstream ps3recomp reproduced in its commit 9a8ac587 (2026-07-05).
+Patches here that touch those tables carry the same values. No other part of RPCS3 is used.
 
 The MIT permission notice of each of the works above:
 

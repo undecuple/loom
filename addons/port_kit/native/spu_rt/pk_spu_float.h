@@ -16,7 +16,7 @@
  *     a subnormal result -> +-0 (sign kept);
  *   - conversions cfltu/cflts (scale 2^(173-i8), clamp, truncate), cuflt/csflt (scale 2^(i8-155), one rounding);
  *   - compares fceq/fcgt/fcmeq/fcmgt (host compares; exponent-255 lanes by the SPU's ordering);
- *   - frsqest and frest (tables of measured constants) and fi (the reference's rounding), with fi_exact beside it.
+ *   - frsqest and frest (tables of RPCS3's values, see below) and fi (the reference's rounding), with fi_exact beside it.
  * A hardware-exact mode (truncating fa/fm) is possible with the *_exact lane functions here, but it would differ from
  * the frozen port and from every existing capture; switching is a project decision (fidelity tolerance, kz3-godot docs/route-b.md Q9).
  *
@@ -257,12 +257,12 @@ static inline uint32_t pk_spu_fcmgt(uint32_t a, uint32_t b)
  * estimate: RT = (-1)^S * (1.BaseFraction - 0.000StepFraction * Y) * 2^(BiasedExponent-127), Y = 0.RA[13:31]
  * (IBM bit numbers; RA's low 19 bits here).
  *
- * The ISA calls frsqest a table lookup and doesn't give the table. These 64 base/step fractions are MEASURED
- * constants: hardware measurements first published by the RPCS3 project (see CREDITS.md), read here as a black box
- * from the frozen KZ3 port's helpers (index i: the result's low 23 bits for input 0x3F000000 | i << 18). No code was
- * taken. The index is the input's lowest exponent bit and top five fraction bits (bits 18-23); the result's exponent
- * is (380 - e) >> 1 for input exponent e, or 255 when e is 0; the sign is always 0. Checked against the frozen helpers
- * on all 2^32 inputs by test/devjobs/estimates_oracle.sh. */
+ * The ISA calls frsqest a table lookup and doesn't give the table. These 64 base/step fractions are the values of
+ * spu_frsqest_fraction_lut in RPCS3's rpcs3/Emu/Cell/SPUThread.cpp (GPL-2.0; see CREDITS.md), as ps3recomp carries
+ * them, read here as a black box from the frozen KZ3 port's helpers (index i: the result's low 23 bits for input
+ * 0x3F000000 | i << 18). No other part of RPCS3 was taken. The index is the input's lowest exponent bit and top five
+ * fraction bits (bits 18-23); the result's exponent is (380 - e) >> 1 for input exponent e, or 255 when e is 0; the
+ * sign is always 0. Checked against the frozen helpers on all 2^32 inputs by test/devjobs/estimates_oracle.sh. */
 static const uint32_t pk_spu__frsqest_frac[64] = {
     0x350160u, 0x34E954u, 0x2F993Du, 0x2F993Du, 0x2AA523u, 0x2AA523u, 0x26190Du, 0x26190Du,
     0x21E4F9u, 0x21E4F9u, 0x1E00E9u, 0x1E00E9u, 0x1A5CD9u, 0x1A5CD9u, 0x16F8CBu, 0x16F8CBu,
@@ -284,12 +284,12 @@ static inline uint32_t pk_spu_frsqest(uint32_t x) { return pk_spu__frsqest_t(x, 
 /* ---- reciprocal estimate (frest) ----
  * SPU ISA v1.2 ("Floating Reciprocal Estimate"): the same result format as frsqest (sign, biased exponent, 13-bit base
  * fraction, 10-bit step fraction), which fi turns into an estimate of 1/x. The ISA doesn't give this table either.
- * These 32 base/step fractions are MEASURED constants: hardware measurements first published by the RPCS3 project
- * (see CREDITS.md), read here as a black box from another port's runtime that reproduces them (index i: the result's
- * low 23 bits for input 0x3F800000 | i << 18). No code was taken. The index is the input's top five fraction bits
- * (bits 18-22); the result's exponent is 253 - e for input exponent e, clamped at 0 (e >= 253 gives exponent 0 with
- * the fraction kept), and the sign is the input's; when e is 0 (zero or denormal) the result is the sign | 0x7FFFFFFF.
- * Checked against that runtime on all 2^32 inputs by test/devjobs/estimates_oracle.sh. */
+ * These 32 base/step fractions are the values of spu_frest_fraction_lut in RPCS3's rpcs3/Emu/Cell/SPUThread.cpp
+ * (GPL-2.0; see CREDITS.md), as ps3recomp carries them, read here as a black box from another port's runtime that
+ * carries them (index i: the result's low 23 bits for input 0x3F800000 | i << 18). No other part of RPCS3 was taken.
+ * The index is the input's top five fraction bits (bits 18-22); the result's exponent is 253 - e for input exponent e,
+ * clamped at 0 (e >= 253 gives exponent 0 with the fraction kept), and the sign is the input's; when e is 0 (zero or
+ * denormal) the result is the sign | 0x7FFFFFFF. Checked against that runtime on all 2^32 inputs by test/devjobs/estimates_oracle.sh. */
 static const uint32_t pk_spu__frest_frac[32] = {
     0x7FFBE0u, 0x7F87A6u, 0x70EF72u, 0x708B40u, 0x638B12u, 0x633AEAu, 0x5792C4u, 0x574AA0u,
     0x4CCA7Eu, 0x4C9262u, 0x430A44u, 0x42D62Au, 0x3A2E12u, 0x39FDFAu, 0x3215E4u, 0x31F1D2u,

@@ -2,7 +2,7 @@ extends Control
 ## The viewer's start menu, drawn on a Control: Open viewer, Controls, Exit. Arrow keys, Enter, Esc, mouse clicks and
 ## controller A/B/D-pad; prompts switch between key and pad glyphs with the last device used. An optional UI pack
 ## (pack_folder/menu.json plus up to four PNG glyphs) replaces the labels and prompts; a pack for another title or a
-## malformed one leaves the defaults. The default strings are drafts until intake words them.
+## malformed one leaves the defaults. The default strings are drafts.
 ## Moved from rc-godot (tooling adba1f2, menus/viewer_menu.gd) under MIT.
 
 signal launched

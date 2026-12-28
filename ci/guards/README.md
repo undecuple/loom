@@ -18,7 +18,7 @@ python3 ci/guards/scrub.py --allow ci/scrub-allow.txt --extra ci/scrub-extra.txt
 | `K` | Key identifiers: licence, console and key-file names | code and data |
 | `D` | Decryption code: decrypt functions and cipher libraries | code and data |
 | `C` | Key-shaped constants: exactly 32 or 64 hex digits, or 16 or more byte literals in a row | every text file |
-| `W` | With `--public` only: internal wording that must not reach a public tree. That means a project manager's upper-case initials, decision-box wording, numbered host and lane names, coordinator session names (`<name>-coord`) and private machine and tool names | every text file, Markdown included |
+| `W` | With `--public` only: private wording that must not reach a public tree, from a word list kept outside the tree | every text file, Markdown included, and every file path (file and folder names) |
 
 Loom's own run (the flake's `tests` check) passes `--allow ci/guards/scrub.allow`. That file has one line: Loom's
 SPU lifter patch 9000, which rewords two upstream comments and so has to quote them in its removed lines; the
@@ -27,14 +27,28 @@ entry is `removed-lines`, so the patch's added lines are still checked.
 **Exemptions:**
 - A 64-digit run on a line that names SHA-256, or a 32-digit run on a line that names MD5, is a hash and passes.
 - Markdown gets only `N` and `C` (and `W` with `--public`), so design docs can name what was left out.
-- `W` ignores case except for the initials, so a lower-case `pm` field (a policy module) passes. Ordinary words with
-  ordinary meanings in code (lane, session, box, host) pass too.
+- `W` ignores case unless a pattern of the list says otherwise (`(?-i:...)`).
 - Binary files are skipped.
 
 **Exit codes:** 0 clean, 1 findings (one `SCRUB RULE PATH:LINE` line each), 2 bad usage.
 
-**`--public`** adds rule `W`, for a tree that is or will be public. This repository's own check runs with it. A port
-that vendors the guard turns it on once its own tree is public.
+**`--public`** adds rule `W`, for a tree that is or will be public. A port that vendors the guard turns it on once its
+own tree is public.
+
+**The private-word list** is never tracked: no word of it belongs in any repository, whole, split or encoded, tests
+and comments included. It is a UTF-8 file with one `REGEX  # reason` per line; matching ignores case, `(?-i:...)` asks
+for exact case, and blank lines and lines starting with `#` are skipped. The first of these names it:
+
+1. `--words FILE`;
+2. the variable `LOOM_PRIVATE_WORDS`;
+3. `$XDG_CONFIG_HOME/loom/private-words.txt`, else `~/.config/loom/private-words.txt`.
+
+With `--public`, the gate exits 2 and passes nothing when that file is missing or empty, has a bad line or lies inside
+the scanned tree. The result line says how many patterns it used; a number lower than your list holds means a changed
+list. Keep the file readable by you alone (`chmod 600`).
+
+The flake's `tests` check runs without `--public`, as its sandbox has no list. The rule runs where the list is: by hand,
+before a commit and on every export ([`ci/export`](../export/README.md), step 4).
 
 **Per-repository files** (each line needs a reason; a line without one is an error):
 - `--allow FILE`: exceptions, as `RULE PATH_GLOB  # reason` (RULE is `N`, `K`, `D`, `C` or `W`). Adding `removed-lines` after the glob limits the exception to a patch's removed lines (one `-`, not the `---` header), so whatever the patch adds is still checked; `N` takes no scope.
@@ -60,7 +74,7 @@ Spindle uses the same rules.
 ## Tests
 
 ```sh
-python3 -m unittest discover -s ci/guards     # 47 tests: 20 scrub, 18 credits, 9 paths/links/fixture_revision; synthetic trees only
+python3 -m unittest discover -s ci/guards     # 55 tests: 28 scrub, 18 credits, 9 paths/links/fixture_revision; synthetic trees only
 ```
 
 **Negative controls:** each test plants one fault and requires exit 1 with the right rule on the right file:
@@ -70,14 +84,16 @@ python3 -m unittest discover -s ci/guards     # 47 tests: 20 scrub, 18 credits, 
 - four forbidden file names;
 - a key in a doc;
 - extra `N`, `K` and `D` patterns;
-- each internal word under `--public`, in Markdown and in C, which must pass without `--public`.
+- a word of a made-up list under `--public`, in Markdown and in C, which must pass without `--public`;
+- `--public` with no list, an empty one, a bad line or a list inside the tree: exit 2 and no pass.
 
 **Also tested:**
 - hashes pass, and docs may name what was left out;
 - the allow file needs a reason and an extra file needs a valid regex;
 - bad usage exits 2;
 - git mode skips ignored files;
-- under `--public`, ordinary words pass (a `pm` field, SIMD lanes, a box mesh, a new session), and `W` can be allowed.
+- under `--public`, the list's places and their order, exact-case patterns, a byte order mark, and that `W` can be
+  allowed.
 
 **Self-check:** the flake check (`nix flake check ./nix`) runs the tests and the gate over this repository. The tests build their faults from fragments, so they pass the gate too.
 

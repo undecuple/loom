@@ -57,7 +57,7 @@ used. Esc or Start returns to the menu. A GLB given on the command line skips th
   each label at most 30 characters) plus up to four PNG glyphs (`key_accept`, `key_back`, `pad_accept`,
   `pad_back`, each at most 512x512 and 1 MiB). Only those fixed, inert files are read. A pack for another title, or
   a malformed one, leaves the current labels. A port keeps its pack private; the addon ships none.
-- **The default labels are drafts** until intake words them.
+- **The default labels are drafts**: their final wording is still to come.
 
 ## Test
 

@@ -47,6 +47,13 @@ commit or a missing repository is bad usage (exit 2).
    # verified export <commit> tree <tree> parent <PREV>
    ```
 
+   Then scan a clean checkout of the exported commit for private wording. CI can't: the word list lies outside the
+   tree ([`ci/guards`](../guards/README.md)).
+
+   ```sh
+   python3 -I ci/guards/scrub.py --root . --walk --public --allow ci/guards/scrub.allow
+   ```
+
 5. **Tag** the verified export, then push it as a fast-forward of the public `main`. Tags, signatures and a release receipt are not checked by this tool.
 
 ## changes.py: the changelog and the change index agree

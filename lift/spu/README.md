@@ -411,8 +411,8 @@ patch was also checked as 10-token runs against RPCS3, and every whole carried f
   1131, 1132) are common idioms: a `for` loop head, `defined(__GNUC__) || defined(__clang__)`, `_mm_set_epi32`
   constants, and the ISA's `base - step * y`.
 - The whole carried files share 17 lines with RPCS3: includes, `template <typename T>` lines, and four rows of the
-  frsqest table. Those are RPCS3's hardware-measured values, in upstream ps3recomp since its 2026-07 estimates
-  commit, credited in `NOTICE` (values only, no code).
+  frsqest table. Those are the values of `spu_frsqest_fraction_lut` in RPCS3's `rpcs3/Emu/Cell/SPUThread.cpp`, in
+  upstream ps3recomp since its 2026-07 estimates commit, credited in `NOTICE` (values only).
 - Nothing SDK-derived or proprietary was found; no patch names another source than those above. The one RPCS3
   reference a patch named (1110: pull request #5435, read for the order of a check, no code) is credited in its row
   and in `NOTICE`.

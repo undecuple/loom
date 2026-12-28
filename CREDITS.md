@@ -79,13 +79,15 @@ included in this repository.
 ## RPCS3
 
 - **URL:** https://github.com/RPCS3/rpcs3
-- **Licence:** GPL-2.0 for its code, none of which is used here
+- **Licence:** GPL-2.0
 - **Used:** the values of the SPU's reciprocal square root estimate table (64 base and step fractions) and of its
-  reciprocal estimate table (32 base and step fractions), which RPCS3 measured on hardware and published. The ISA
-  doesn't give them. `addons/port_kit/native/spu_rt/pk_spu_float.h` carries them as measured constants
-  (`pk_spu__frsqest_frac`, `pk_spu__frest_frac`). They were read black-box, by calling another port's runtime that
-  reproduces them and reading its results; no RPCS3 code or text was taken. The carried SPU lifter's `runtime/spu/spu_helpers.h` holds
-  the same values, as upstream ps3recomp carries them (`lift/spu/NOTICE`).
+  reciprocal estimate table (32 base and step fractions). The ISA doesn't give them. They are the values of
+  `spu_frsqest_fraction_lut` and `spu_frest_fraction_lut` in RPCS3's `rpcs3/Emu/Cell/SPUThread.cpp`; upstream
+  ps3recomp reproduced them from that file in its commit 9a8ac587 (2026-07-05, `runtime/spu/spu_helpers.h`).
+  `addons/port_kit/native/spu_rt/pk_spu_float.h` carries them (`pk_spu__frsqest_frac`, `pk_spu__frest_frac`); they were
+  read there by calling another port's runtime that carries them and reading its results. The carried SPU lifter's
+  `runtime/spu/spu_helpers.h` and its patches hold the same values (`lift/spu/NOTICE`). No other RPCS3 code or data is
+  carried.
 - **Used:** as a reference only, the order of a check in its pull request #5435 (a last check for the SPU
   reservation-lost event before GETLLAR replaces the old reservation), which SPU lifter patch 1110 follows too. No
   code or text was taken (`lift/spu/NOTICE`).

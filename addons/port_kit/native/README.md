@@ -303,8 +303,8 @@ native rewrites of job bodies that use them (such as an audio job's levels and p
 
 | Function | What it is |
 |---|---|
-| `pk_spu_frsqest(x)` | The base and step word. Its 64 fractions are measured constants: the ISA doesn't give the table (see below) |
-| `pk_spu_frest(x)` | The reciprocal estimate's base and step word. Its 32 fractions are measured constants too |
+| `pk_spu_frsqest(x)` | The base and step word. Its 64 fractions are RPCS3's values: the ISA doesn't give the table (see below) |
+| `pk_spu_frest(x)` | The reciprocal estimate's base and step word. Its 32 fractions are RPCS3's values too |
 | `pk_spu_fi(a, b)` | The interpolation as the reference runtime computes it, which is what the gates compare against |
 | `pk_spu_fi_exact(a, b)` | The ISA's equation computed exactly and truncated. The reference uses it on exponent-255 lanes |
 | `pk_q_frsqest`, `pk_q_frest`, `pk_q_fi`, `pk_q_fi_exact` | The same on four lanes |
@@ -316,9 +316,10 @@ Estimate" and "Floating Interpolate") specifies:
 
 It calls both table lookups, but doesn't give the tables.
 
-**Where the tables come from.** frsqest's 64 entries and frest's 32 are hardware measurements, first published by
-the RPCS3 project (credited in [CREDITS.md](../../../CREDITS.md)). They were read here as a black box, by calling a
-reference runtime that reproduces them and reading its results; no code or text was taken.
+**Where the tables come from.** frsqest's 64 entries and frest's 32 are the values of
+`spu_frsqest_fraction_lut` and `spu_frest_fraction_lut` in RPCS3's `rpcs3/Emu/Cell/SPUThread.cpp` (GPL-2.0; credited in
+[CREDITS.md](../../../CREDITS.md)), as ps3recomp carries them. They were read here by calling a runtime that carries
+them and reading its results. No other part of RPCS3 was taken.
 
 | | frsqest | frest |
 |---|---|---|

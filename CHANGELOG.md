@@ -10,6 +10,30 @@ lists each ID with the paths it touched, the test that covers it, its must-fail 
 The short commit IDs and PR numbers in brackets are from Loom's development history. The public repository holds one
 commit per release, so they don't resolve there; they are kept to trace each change.
 
+## 0.2.2 - 2026-12-28
+
+Corrected credits for the SPU estimate tables, and a stricter public scrub. The lifters, the build kit and the native
+code are those of 0.2.1, apart from comments and credits.
+
+**Who should update:** ports that copy `pk_spu_float.h` or repeat its credit, and anyone who runs
+`ci/guards/scrub.py --public`.
+
+### What a port will notice
+
+- **ci/guards/scrub.py `--public`** reads its private words from a file outside the tree (`--words FILE`,
+  `LOOM_PRIVATE_WORDS`, else `~/.config/loom/private-words.txt`), and exits 2 without a usable one. A port that vendors
+  the guard and passes `--public` writes its own list (`ci/guards/README.md`). The rule now checks file and folder names
+  as well as contents.
+- The flake's `tests` check no longer passes `--public`, as its sandbox has no list. Run the rule by hand before a
+  release (`ci/export/README.md`, step 4).
+
+### Changes
+
+- **Credits:** the values of the frsqest and frest tables are those of two tables in RPCS3's
+  `rpcs3/Emu/Cell/SPUThread.cpp`, which ps3recomp reproduced. `CREDITS.md`, `lift/spu/NOTICE` and the comments of
+  `addons/port_kit/native/spu_rt/pk_spu_float.h` now say so. No value and no code in that header changed.
+- **port_kit's viewer:** two comments about its default labels are reworded.
+
 ## 0.2.1 - 2026-12-23
 
 A security fix for the PSARC reader, `pack/psarc/psarc.py`. Nothing else changed since 0.2.0.
