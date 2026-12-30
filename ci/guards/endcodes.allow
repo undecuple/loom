@@ -1,0 +1,14 @@
+{
+  "schema": "loom.endcodes-allow/1",
+  "entries": [
+    {"path": "addons/port_kit/native/test/lzma/run_test.sh", "line": "| tee \"$work/log\" | grep -E \"^(Ran|OK|FAILED)|FAIL:|ERROR:\" || true", "reason": "The filter is for display. The next check requires the unit test summary in the saved log."},
+    {"path": "addons/port_kit/native/test/lzma/run_test.sh", "line": "echo \"lzma test: PASS\"", "reason": "A missing OK summary exits 1 before this message."},
+    {"path": "addons/port_kit/test/run_test.sh", "line": "| grep -E \"failures|FAIL|ERROR\" || true", "reason": "The filter is for display. Each iteration checks the saved log for a zero failure count."},
+    {"path": "addons/port_kit/test/run_test.sh", "line": "echo \"port_kit test: PASS\"", "reason": "The refusal check requires both exit 2 and the expected message or calls fail."},
+    {"path": "capture/test/run_test.sh", "line": "echo \"capture test: PASS\"", "reason": "Each invalid option must be refused. Acceptance calls fail and exits 1."},
+    {"path": "localbuild/gdext/test/run_test.sh", "line": "echo \"gdext test: PASS\"", "reason": "Each invalid build setting must be refused. Unexpected success calls fail and exits 1."},
+    {"path": "localbuild/remote/test/run_test.sh", "line": "echo \"remote test: PASS\"", "reason": "The last hold is a negative control. Accepting it calls fail and exits 1."},
+    {"path": "pack/geometry/test/run_test.sh", "line": "echo \"geometry test: PASS\"", "reason": "The native test and Python assertions run directly under set -e before this message."},
+    {"path": "samples/weft/test/run_test.sh", "line": "echo \"ok: Weft built from the synthetic disc, its lifted code matched the model, and it drew on Forward+\"", "reason": "Frame checks call fail on blank or identical frames or the wrong renderer."}
+  ]
+}

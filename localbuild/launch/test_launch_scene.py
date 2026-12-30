@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -87,9 +88,54 @@ class IncompleteExport(Base):
         self.assertEqual(rc, 1, text)
         self.assertIn("instance colours: missing sidecar", text)
 
+    def test_strict_refuses_unsettled_animation(self):
+        """With --anim-plan strict, a scene the animation planner cannot settle is refused before Godot runs."""
+        self.sample.animate(("step60", 60), interpolation="STEP")
+        rc, text = self.run_cli(self.manifest, self.game, self.sample.path, "--probe", "--godot", self.tmp/"no-godot",
+                                "--anim-plan", "strict")
+        self.assertEqual(rc, 1, text)
+        self.assertIn("animation plan: unsupported STEP interpolation in 'step60'", text)
+        self.assertNotIn("Imported scene", text)
+
+
+class OtherGodot(Base):
+    """The probe plans for the Godot it runs (a stand-in reporting 4.8, so no Godot is needed)."""
+
+    def test_animated_probe_on_another_godot(self):
+        godot = test_import_scene.fake_godot(self.tmp, "4.8.stable.official.0123abc")
+        self.sample.animate(("pulse60", 60))
+        rc, text = self.run_cli(self.manifest, self.game, self.sample.path, "--probe", "--godot", godot)
+        self.assertEqual(rc, 0, text)
+        self.assertIn("Imported scene ", text)
+        self.assertEqual([(p["policy"], p["bake_hz"], p["engine"]) for p in test_import_scene.fake_plans(self.tmp)],
+                         [("linear-grid-v1", 60, "4.8")])
+
 
 @unittest.skipUnless(shutil.which("godot"), "needs godot on PATH")
 class Launch(Base):
+    def test_animated_probe_when_the_pin_differs(self):
+        """The Godot on PATH need not be Loom's pin: with the pin read as 4.6.0, an animated scene still loads."""
+        self.sample.animate(("pulse60", 60))
+        with patch.object(launch_scene.import_scene.anim_plan, "pinned_engine", return_value="4.6.0"):
+            rc, text = self.run_cli(self.manifest, self.game, self.sample.path, "--probe")
+        self.assertEqual(rc, 0, text)
+        self.assertIn("Imported scene meshes=2 surfaces=2 textured=2", text)
+
+    def test_animated_probe(self):
+        """A LINEAR pulse loads at its planned rate in both modes; a STEP track loads by default at the engine's own
+        rate, with a note naming why."""
+        self.sample.animate(("pulse60", 60))
+        for mode in ("default", "strict"):
+            rc, text = self.run_cli(self.manifest, self.game, self.sample.path, "--probe", "--anim-plan", mode)
+            self.assertEqual(rc, 0, text)
+            self.assertIn("Imported scene meshes=2 surfaces=2 textured=2", text)
+            self.assertNotIn("Animation plan:", text)
+        self.sample.animate(("step60", 60), interpolation="STEP")
+        rc, text = self.run_cli(self.manifest, self.game, self.sample.path, "--probe")
+        self.assertEqual(rc, 0, text)
+        self.assertIn("Animation plan: engine-default (unsupported STEP interpolation in 'step60'", text)
+        self.assertIn("Imported scene meshes=2 surfaces=2 textured=2", text)
+
     def test_probe_after_the_input_check(self):
         rc, text = self.run_cli(self.manifest, self.game, self.sample.path, "--probe")
         self.assertEqual(rc, 0, text)

@@ -70,7 +70,7 @@ cmake -S localbuild/gdext -B build -DPORT_NAME=myport \
 With `PORT_COMPILER_CACHE=auto` (CMake or environment), every compile goes through ccache, with `CCACHE_BASEDIR` set
 to the folder that holds the work folders and the working folder left out of the hash. A clean rebuild, or a build
 in another work folder, then takes unchanged objects from the cache. Two clean Weft builds in folders at different
-depths share all 66 objects and give byte-identical libraries; on Weft a clean build drops from 6.4 s to 3.5 s.
+depths share all 67 objects and give byte-identical libraries; on Weft a clean build drops from 6.4 s to 3.5 s.
 The path maps below are what make the objects folder-independent. The Loom shell provides ccache. Without Nix,
 install it yourself: it is optional and not pinned. Set `CCACHE_DIR` to choose where the cache lives.
 
@@ -127,6 +127,8 @@ python3 localbuild/gdext/measure.py BUILD --json report.json -- -DPORT_NAME=mypo
 
 It configures with Ninja, then builds the lift library, then the extension, which by then is mostly the link. For each phase it reports the wall time, the peak memory of the whole process tree (every compiler and linker running at once) and the largest single process, sampled from `/proc`.
 
+When a phase fails, `measure.py` also writes that phase's log to stderr, so a runner that keeps only the job log (the build server does not hand out the results of a failed job) still shows the cause. The server's job log keeps its first 1 MiB and drops the rest unmarked, so the output is held to 256 KiB and says what it left out: first every distinct linker `undefined symbol` / `undefined reference` and compiler `error:` line once, with its count (`x3 ...`), in first-seen order; then the last 100 lines of the log; then one `measure: N lines omitted ..., full log at <path>` line. If the distinct error lines alone exceed the budget, a `N distinct error lines omitted` line says so. Nothing is capped without a line. A passing run prints nothing extra. This is what a deliberate first link pass with `PORT_LINK_ALL_ERRORS` uses to collect every undefined symbol in one job.
+
 **Synthetic lifts:** `test/synth_lift.py OUT --functions N --chunks K` writes a lift in the same shape: the context struct, generated register, memory and call bodies, and the function table. It is generated from a seed and has nothing from any game. Its header has `synth_lift_expect()`, the checksum a run of the first function must give, so a test can prove the lifted code linked and runs.
 
 **On the build server:** `localbuild/remote` runs these builds on the shared build server, booked first, and fetches the measurements.
@@ -169,6 +171,7 @@ It must also succeed with `PORT_STRICT_SOURCES=OFF`.
 - a 3000-function synthetic lift is built as an OBJECT library through `measure.py`, and its report is checked;
 - the extension is loaded in Godot, where the first lifted function must give the generator's checksum;
 - a STATIC build with unity batches and 2 jobs links, with the lifted symbols hidden;
+- `test/test_measure.py` (unit test, in the flake's `tests` check) runs `measure.py` with a fake `cmake` that fails with linker errors: the error lines appear on stderr once with their counts, the tail and the omitted-lines line follow, the budget overflow is reported, and a passing run prints nothing extra;
 - an empty lift folder, a bad kind and a bad job count are refused.
 
 **Compiler checks:**

@@ -93,9 +93,11 @@ import re
 import struct
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from dropped_calls import FUNC_HEAD  # noqa: E402  (every header the lifter writes: one pattern for both tools)
+
 PT_LOAD = 1
 PF_X = 1
-FUNC_HEAD = re.compile(r"^void func_([0-9A-F]{8})(?:__lifted)?\(ppu_context\* ctx\) \{")
 LABEL = re.compile(r"^loc_([0-9A-F]{8}):")
 LR_SET = re.compile(r"ctx->lr = 0x([0-9A-F]{8});")
 TODO = re.compile(r"/\* TODO: (\S+)")
@@ -175,7 +177,7 @@ def load_lift(recomp_dir):
         for i, line in enumerate(lines):
             m = FUNC_HEAD.match(line)
             if m:
-                cur = int(m.group(1), 16)
+                cur = int(m.group(2), 16)
                 reach[cur] = max(reach.get(cur, cur + 4), cur + 4)
                 continue
             if cur is None:
@@ -197,6 +199,9 @@ def load_lift(recomp_dir):
             if m and m.group(1) != ".word":
                 near = any(0 <= j < len(lines) and WORD_TODO.search(lines[j]) for j in (i - 1, i + 1))
                 markers.append((m.group(1), near))
+    if not reach:
+        raise ValueError(f"{recomp_dir}: no lifted function in {len(chunks)} chunk(s): empty, or headers in a form "
+                         "this tool doesn't know")
     return entries, label_owners, reach, markers, cases
 
 

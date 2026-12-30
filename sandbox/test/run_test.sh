@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # sandbox/private.sh on synthetic projects: isolation, the .git mask, local/ and its external store, sections,
-# reference binds and refusals. Needs bwrap and user namespaces; exits 77 (skip) where namespaces are unavailable.
+# reference binds and refusals. Needs bwrap and user namespaces; exits 77 (skip) where the kernel refuses
+# a user namespace. A bwrap that is missing, or that fails although namespaces work, is a failure.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 box=$here/private.sh
@@ -12,6 +13,12 @@ bad() { fails=$((fails+1)); echo "FAIL $*" >&2; }
 expect() { local label=$1; shift; if "$@"; then ok; else bad "$label"; fi; }
 mkdir -p "$t/p" && echo data >"$t/p/file"
 if ! bwrap --unshare-all --dev-bind / / --proc /proc -- "$(command -v true)" 2>/dev/null; then
+  bwrap --version >/dev/null || { echo "FAIL bwrap is missing or does not start" >&2; exit 1; }
+  # Ask the kernel without bwrap (as `unshare -U true` would): only its own no is a reason to skip.
+  userns=$(python3 -c 'import os
+try: os.unshare(os.CLONE_NEWUSER); print("yes")
+except OSError: print("no")') || userns=unknown
+  [ "$userns" = no ] || { echo "FAIL bwrap cannot make a sandbox (user namespaces: ${userns:-no answer})" >&2; exit 1; }
   echo "sandbox: user namespaces unavailable here; skipped"; exit 77
 fi
 run() { (cd "$t/p" && SECRET=hidden "$box" "$@"); }

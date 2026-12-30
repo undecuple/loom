@@ -84,5 +84,48 @@ func run() -> void:
 		check(viewer.camera.is_position_in_frustum(target), "the box is in view after framing")
 	check(viewer.read_scene(ProjectSettings.globalize_path("user://pose.json")) == null, "a non-GLB path is refused")
 	check(viewer.read_scene("/nonexistent/x.glb") == null, "a missing GLB is refused")
+
+	# The command line after --: a GLB, then --pose FILE and --plan FILE, each at most once and in either order.
+	var none := {"glb": "a.glb", "pose": "", "plan": ""}
+	for good in [[["a.glb"], none],
+			[["a.glb", "--pose", "p.json"], {"glb": "a.glb", "pose": "p.json", "plan": ""}],
+			[["a.glb", "--plan", "q.json"], {"glb": "a.glb", "pose": "", "plan": "q.json"}],
+			[["a.glb", "--plan", "q.json", "--pose", "p.json"], {"glb": "a.glb", "pose": "p.json", "plan": "q.json"}]]:
+		check(viewer.scene_arguments(PackedStringArray(good[0])) == good[1], "arguments " + str(good[0]))
+	for bad in [[], ["--pose", "p.json"], ["a.glb", "--pose"], ["a.glb", "--plan", "q.json", "--plan", "r.json"],
+			["a.glb", "--other", "x"], ["a.glb", "pose", "p.json"], ["a.glb", "b.glb"],
+			["a.glb", "--pose", "p.json", "--plan"]]:
+		check(viewer.scene_arguments(PackedStringArray(bad)).is_empty(), "refused arguments " + str(bad))
+
+	# Engine versions in animation plans: numbers, a missing patch read as 0, anything else malformed.
+	check(viewer.engine_key("4.7.2") == [4, 7, 2] and viewer.engine_key("4.7.2") == viewer.engine_key("4.7.2"),
+		"engine 4.7.2")
+	check(viewer.engine_key("4.8") == viewer.engine_key("4.8.0"), "engine 4.8 is 4.8.0")
+	check(viewer.engine_key("4.7.2") != viewer.engine_key("4.7.3"), "engine 4.7.2 is not 4.7.3")
+	check(viewer.engine_key("10.0.12") == [10, 0, 12], "engine 10.0.12")
+	for bad in ["4", "4.7.2.1", "4.7.x", "v4.7", "4.07", "4.7.2-stable", "", " 4.7", "4.7.2.stable.official",
+			"4.7.2\n", "4.7\n", "4.7.2\n\n"]:
+		check(viewer.engine_key(bad).is_empty(), "malformed engine " + bad.c_escape())
+
+	# Planned rates: one of the plan's candidates, which hold the base rates (others are recorded hints).
+	var base := {"candidates": [30.0, 60.0, 120.0]}
+	var hinted := {"candidates": [25, 30, 60, 120]}
+	for good in [[base, 30.0], [base, 60.0], [base, 120.0], [hinted, 25.0]]:
+		check(viewer.planned_rate(good[0], good[1]), "planned rate " + str(good))
+	for bad in [[base, 25.0], [base, 45.0], [base, 1.0], [hinted, 50.0], [{"candidates": [60]}, 60.0],
+			[{"candidates": [25, 30, 60, 120, 130]}, 25.0], [{"candidates": [30, 60, 90.5, 120]}, 60.0],
+			[{"candidates": "30,60,120"}, 60.0], [{}, 60.0], [{"candidates": [30, 60, 120, "45"]}, 60.0]]:
+		check(not viewer.planned_rate(bad[0], bad[1]), "unplanned rate " + str(bad))
+
+	# The key-time tolerance a linear-grid-v1 plan was made with: exactly the planner's (1e-5 s, two float32 steps).
+	var tolerance := {"time_tolerance_s": 0.00001, "time_tolerance_ulps": 2}
+	check(viewer.planned_tolerance(tolerance), "planned tolerance")
+	check(viewer.planned_tolerance(JSON.parse_string('{"time_tolerance_s": 1e-05, "time_tolerance_ulps": 2}')),
+		"planned tolerance as the planner writes it")
+	for bad in [{"time_tolerance_s": 0.0001, "time_tolerance_ulps": 2}, {"time_tolerance_s": 0.00001,
+			"time_tolerance_ulps": 3}, {"time_tolerance_s": 0.00001, "time_tolerance_ulps": 0},
+			{"time_tolerance_ulps": 2}, {"time_tolerance_s": 0.00001}, {"time_tolerance_s": "1e-05",
+			"time_tolerance_ulps": 2}, {"time_tolerance_s": 0.00001, "time_tolerance_ulps": 2.5}, {}]:
+		check(not viewer.planned_tolerance(bad), "other tolerance " + str(bad))
 	print("Viewer failures = ", failures)
 	quit(1 if failures else 0)

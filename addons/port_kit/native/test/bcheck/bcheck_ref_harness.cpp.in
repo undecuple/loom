@@ -1,0 +1,304 @@
+/* The behaviour check's reference harness (test only), filled in by bcheck_ref.py. It is the independent side of the
+ * test: its own flat guest memory, its own big-endian accessors written with shifts, its own drain, host stubs that
+ * follow each case's script, and an access log from which the runner derives each byte's provenance. It includes the
+ * lifter's emitted code and nothing of the gate.
+ *
+ * The lifter's raw-access macros (the byte-reversed loads and stores) read the window directly; they are routed
+ * through this harness's accessors so the log sees them too. (Header helpers that expanded them before this point,
+ * the vector forms, are not routed; the step-1 program uses none.) */
+#include "ppu_recomp.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+template <class T> static T ref_raw_ld(uint64_t ea);
+template <class T> static void ref_raw_st(uint64_t ea, T v);
+#undef VM_RAW_LD
+#undef VM_RAW_ST
+#define VM_RAW_LD(T, ea) ref_raw_ld<T>(ea)
+#define VM_RAW_ST(T, ea, val) ref_raw_st<T>((ea), (T)(val))
+
+#include "ppu_recomp_000.cpp"
+
+#undef vm_read8
+#undef vm_read16
+#undef vm_read32
+#undef vm_read64
+#undef vm_write8
+#undef vm_write16
+#undef vm_write32
+#undef vm_write64
+
+static const uint32_t MEMSIZE = 0x100000;
+static uint8_t mem[MEMSIZE];
+extern "C" {
+uint8_t* vm_base = mem;
+int vm_inline_ok = 0, vm_inline_st_ok = 0;
+uint32_t ppu_vm_size = MEMSIZE, ppu_hle_inject_base = 0, g_barrier_sync_watch = 0, g_null_sweep_hi = 0;
+const unsigned char* g_spu_coh_bits = nullptr;
+unsigned char g_ppu_vm_page[65536];
+PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*) = nullptr;
+}
+
+static ppu_context* g_ctx;
+static int g_depth;          /* 0 while lifted code runs, 1 inside a host stub */
+static unsigned g_returned;  /* host calls that have returned */
+
+static void fatal(const char* what, uint64_t v)
+{
+    std::printf("FATAL %s 0x%llx\n", what, (unsigned long long)v);
+    std::exit(3);
+}
+static void bound(uint32_t ea, unsigned n)
+{
+    if ((uint64_t)ea + n > MEMSIZE) fatal("access outside the reference memory", ea);
+}
+/* A line per access: depth, host calls returned, r or w, address, size, bytes before, bytes after, r1. */
+static void log_access(char rw, uint32_t ea, unsigned n, const uint8_t* before)
+{
+    std::printf("A %d %u %c %08X %u ", g_depth, g_returned, rw, ea, n);
+    for (unsigned i = 0; i < n; i++) std::printf("%02X", before[i]);
+    std::printf(" ");
+    for (unsigned i = 0; i < n; i++) std::printf("%02X", mem[ea + i]);
+    std::printf(" %016llX\n", (unsigned long long)(g_ctx ? g_ctx->gpr[1] : 0));
+}
+static uint64_t load_be(uint64_t a, unsigned n)
+{
+    const uint32_t ea = (uint32_t)a;
+    bound(ea, n);
+    uint64_t v = 0;
+    for (unsigned i = 0; i < n; i++) v = v << 8 | mem[ea + i];
+    log_access('r', ea, n, mem + ea);
+    return v;
+}
+static void store_be(uint64_t a, unsigned n, uint64_t v)
+{
+    const uint32_t ea = (uint32_t)a;
+    bound(ea, n);
+    uint8_t before[8];
+    std::memcpy(before, mem + ea, n);
+    for (unsigned i = 0; i < n; i++) mem[ea + i] = (uint8_t)(v >> (8 * (n - 1 - i)));
+    log_access('w', ea, n, before);
+}
+template <class T> static T ref_raw_ld(uint64_t a)  /* the bytes as the host reads them: little-endian */
+{
+    const uint32_t ea = (uint32_t)a;
+    bound(ea, sizeof(T));
+    uint64_t v = 0;
+    for (unsigned i = 0; i < sizeof(T); i++) v |= (uint64_t)mem[ea + i] << (8 * i);
+    log_access('r', ea, sizeof(T), mem + ea);
+    return (T)v;
+}
+template <class T> static void ref_raw_st(uint64_t a, T val)
+{
+    const uint32_t ea = (uint32_t)a;
+    bound(ea, sizeof(T));
+    uint8_t before[8];
+    std::memcpy(before, mem + ea, sizeof(T));
+    for (unsigned i = 0; i < sizeof(T); i++) mem[ea + i] = (uint8_t)((uint64_t)val >> (8 * i));
+    log_access('w', ea, sizeof(T), before);
+}
+
+extern "C" {
+uint8_t vm_read8(uint64_t a) { return (uint8_t)load_be(a, 1); }
+uint16_t vm_read16(uint64_t a) { return (uint16_t)load_be(a, 2); }
+uint32_t vm_read32(uint64_t a) { return (uint32_t)load_be(a, 4); }
+uint64_t vm_read64(uint64_t a) { return load_be(a, 8); }
+void vm_write8(uint64_t a, uint8_t v) { store_be(a, 1, v); }
+void vm_write16(uint64_t a, uint16_t v) { store_be(a, 2, v); }
+void vm_write32(uint64_t a, uint32_t v) { store_be(a, 4, v); }
+void vm_write64(uint64_t a, uint64_t v) { store_be(a, 8, v); }
+int ppu_stwcx32(uint64_t a, uint32_t expected, uint32_t v)
+{
+    if (vm_read32(a) != expected) return 0;
+    vm_write32(a, v);
+    return 1;
+}
+int ppu_stdcx64(uint64_t a, uint64_t expected, uint64_t v)
+{
+    if (vm_read64(a) != expected) return 0;
+    vm_write64(a, v);
+    return 1;
+}
+int spu_coh_is_reserved(uint32_t) { return 0; }
+void ppu_st_coh(uint32_t ea, const void*, uint32_t) { fatal("ppu_st_coh", ea); }
+void ppu_store_note(uint32_t ea, uint32_t) { fatal("ppu_store_note", ea); }
+}
+
+/* ---- the case script ---- */
+struct InRange { int ptr, len_reg; uint32_t len; };
+struct OutWrite { int ptr; const uint8_t* bytes; unsigned n; };
+struct Unseen { uint32_t ea; const uint8_t* bytes; unsigned n; };
+struct RegSet { int reg; uint64_t value; };
+struct Step {
+    int kind; uint64_t target;
+    const InRange* ins; unsigned nins;
+    const OutWrite* outs; unsigned nouts;
+    const Unseen* unseen; unsigned nunseen;
+    const RegSet* rets; unsigned nrets;
+};
+struct MemInit { uint32_t ea; const uint8_t* bytes; unsigned n; };
+struct Window { uint32_t ea; unsigned n; };
+struct Case {
+    const char* name; void (*fn)(ppu_context*);
+    uint64_t gpr[32]; uint64_t fpr[32]; uint32_t cr; uint64_t lr, ctr; uint32_t xer, fpscr, vscr, vrsave; uint64_t thread_id;
+    const MemInit* mem; unsigned nmem;
+    const uint64_t* tb; unsigned ntb;
+    const Step* steps; unsigned nsteps;
+    const Window* windows; unsigned nwindows;
+};
+
+static const Case* g_case;
+static unsigned g_tb;
+
+static void print_ctx(const char* tag, const ppu_context* c)
+{
+    std::printf("%s ", tag);
+    const uint8_t* p = (const uint8_t*)c;
+    for (size_t i = 0; i < sizeof *c; i++) std::printf("%02X", p[i]);
+    std::printf("\n");
+}
+
+extern "C" uint64_t ppu_timebase_now(void)
+{
+    if (g_tb >= g_case->ntb) fatal("timebase read past the script", g_tb);
+    const uint64_t v = g_case->tb[g_tb++];
+    std::printf("T %llu\n", (unsigned long long)v);
+    return v;
+}
+
+static void host_call(int kind, uint64_t target, ppu_context* c)
+{
+    if (g_returned >= g_case->nsteps) fatal("host call past the script", target);
+    const Step& s = g_case->steps[g_returned];
+    if (s.kind != kind || s.target != target) fatal("host call other than the script's", target);
+    std::printf("HC %u %d %llu\n", g_returned, kind, (unsigned long long)target);
+    std::printf("HG %u", g_returned);
+    for (int r = 0; r < 32; r++) std::printf(" %016llX", (unsigned long long)c->gpr[r]);
+    std::printf("\n");
+    print_ctx("HX", c);
+    g_depth = 1;
+    for (unsigned i = 0; i < s.nins; i++) {
+        const uint64_t ea = c->gpr[s.ins[i].ptr];
+        const uint64_t n = s.ins[i].len_reg >= 0 ? c->gpr[s.ins[i].len_reg] : s.ins[i].len;
+        for (uint64_t k = 0; k < n; k++) (void)vm_read8(ea + k);
+    }
+    for (unsigned i = 0; i < s.nouts; i++)
+        for (unsigned k = 0; k < s.outs[i].n; k++) vm_write8(c->gpr[s.outs[i].ptr] + k, s.outs[i].bytes[k]);
+    for (unsigned i = 0; i < s.nunseen; i++) {
+        bound(s.unseen[i].ea, s.unseen[i].n);
+        std::memcpy(mem + s.unseen[i].ea, s.unseen[i].bytes, s.unseen[i].n);
+    }
+    for (unsigned i = 0; i < s.nrets; i++) c->gpr[s.rets[i].reg] = s.rets[i].value;
+    g_depth = 0;
+    print_ctx("HR", c);
+    g_returned++;
+}
+
+extern "C" void lv2_syscall(ppu_context* c) { host_call(1, c->gpr[11], c); }
+extern "C" void ps3_hle_call(unsigned int nid, ppu_context* c) { host_call(2, nid, c); }
+
+/* the bindings: rows run their lifted bodies; native-bound callees are scripted host calls */
+@@BINDINGS@@
+
+struct FnAddr { uint32_t addr; void (*fn)(ppu_context*); int host; };
+static const FnAddr k_fns[] = {
+@@FNTABLE@@
+};
+
+static const FnAddr* find_addr(uint32_t a)
+{
+    for (const FnAddr& f : k_fns)
+        if (f.addr == a) return &f;
+    return nullptr;
+}
+static const FnAddr* find_fn(void* p)
+{
+    for (const FnAddr& f : k_fns)
+        if ((void*)f.fn == p) return &f;
+    return nullptr;
+}
+extern "C" void ps3_indirect_call_to(ppu_context* c, uint32_t t)
+{
+    const FnAddr* f = find_addr(t);
+    if (!f) fatal("indirect call to no function", t);
+    f->fn(c);
+}
+extern "C" void ps3_indirect_call(ppu_context* c) { ps3_indirect_call_to(c, (uint32_t)c->ctr); }
+
+@@CASEDATA@@
+
+static uint64_t mem_hash()
+{
+    uint64_t h = 1469598103934665603ull;
+    for (uint32_t i = 0; i < MEMSIZE; i++) h = (h ^ mem[i]) * 1099511628211ull;
+    return h;
+}
+
+static void noop(ppu_context*) {}
+
+static void run(const Case& k, bool as_noop)
+{
+    std::memset(mem, 0, sizeof mem);
+    for (unsigned i = 0; i < k.nmem; i++) std::memcpy(mem + k.mem[i].ea, k.mem[i].bytes, k.mem[i].n);
+    static ppu_context c;
+    std::memset(&c, 0, sizeof c);
+    for (int r = 0; r < 32; r++) c.gpr[r] = k.gpr[r];
+    for (int r = 0; r < 32; r++) std::memcpy(&c.fpr[r], &k.fpr[r], 8);
+    c.cr = k.cr;
+    c.lr = k.lr;
+    c.ctr = k.ctr;
+    c.xer = k.xer;
+    c.fpscr = k.fpscr;
+    c.vscr = k.vscr;
+    c.vrsave = k.vrsave;
+    c.thread_id = k.thread_id;
+    g_ctx = &c;
+    g_case = &k;
+    g_depth = 0;
+    g_returned = 0;
+    g_tb = 0;
+    g_trampoline_fn = nullptr;
+    std::printf("CASE %s %s\n", k.name, as_noop ? "noop" : "lifted");
+    std::printf("R1 %016llX\n", (unsigned long long)c.gpr[1]);
+    std::printf("MX0 %08X\n", __builtin_ia32_stmxcsr());
+    print_ctx("CTX0", &c);
+    (as_noop ? noop : k.fn)(&c);
+    while (g_trampoline_fn) { /* this harness's own drain: a host target stays pending */
+        void (*f)(void*) = g_trampoline_fn;
+        const FnAddr* e = find_fn((void*)f);
+        if (!e) fatal("trampoline slot holds no function", (uint64_t)(uintptr_t)f);
+        if (e->host) {
+            std::printf("PEND %08X\n", e->addr);
+            g_trampoline_fn = nullptr;
+            break;
+        }
+        g_trampoline_fn = nullptr;
+        f(&c);
+    }
+    std::printf("MX1 %08X\n", __builtin_ia32_stmxcsr());
+    print_ctx("CTX1", &c);
+    for (int r = 0; r < 32; r++) std::printf("GPR %d %016llX\n", r, (unsigned long long)c.gpr[r]);
+    for (int r = 0; r < 32; r++) {
+        uint64_t b;
+        std::memcpy(&b, &c.fpr[r], 8);
+        std::printf("FPR %d %016llX\n", r, (unsigned long long)b);
+    }
+    std::printf("CR %08X\n", c.cr);
+    for (unsigned i = 0; i < k.nwindows; i++)
+        for (unsigned j = 0; j < k.windows[i].n; j++) std::printf("MEM %08X %02X\n", k.windows[i].ea + j, mem[k.windows[i].ea + j]);
+    std::printf("HOSTS %u TB %u\n", g_returned, g_tb);
+    std::printf("MEMHASH %016llX\n", (unsigned long long)mem_hash());
+    std::printf("END\n");
+}
+
+int main()
+{
+    for (const Case& k : k_cases) {
+        run(k, false);
+        run(k, true);
+    }
+    return 0;
+}

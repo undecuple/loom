@@ -1,6 +1,8 @@
 """scene_check.py on a synthetic triangle: repeated loads, the viewer hand-off, bad poses, pickup and identity checks.
 
 Needs godot on PATH (the flake's scene check); without it the cases are skipped."""
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -47,6 +49,89 @@ def example(root):
     reference.with_suffix(".input").write_bytes(b"fixture input")
     reference.write_bytes(check.canonical(ref))
     return scene, reference
+
+
+def animated(rates, interpolation="LINEAR", times=None):
+    """The triangle with one translation clip per rate (keys at 0, 1/rate and 2/rate s, or the given times), LINEAR
+    unless given."""
+    blob = triangle()
+    size = struct.unpack_from("<I", blob, 12)[0]
+    doc = json.loads(blob[20:20+size])
+    binary = bytearray(blob[28+size:])
+    doc["animations"] = []
+    for rate in rates:
+        first = len(doc["accessors"])
+        for data, kind in ((struct.pack("<3f", *(times or (0, 1/rate, 2/rate))), "SCALAR"),
+                           (struct.pack("<9f", 0,0,0, 0,1,0, 0,0,0), "VEC3")):
+            doc["bufferViews"].append({"buffer": 0, "byteOffset": len(binary), "byteLength": len(data)})
+            doc["accessors"].append({"bufferView": len(doc["bufferViews"]) - 1, "componentType": 5126,
+                                     "type": kind, "count": 3})
+            binary += data
+        doc["animations"].append({"name": "pulse%d" % rate, "extras": {"spindle_fps": rate},
+                                  "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}],
+                                  "samplers": [{"input": first, "output": first + 1,
+                                                "interpolation": interpolation}]})
+    doc["buffers"][0]["byteLength"] = len(binary)
+    data = check.canonical(doc)
+    data += b" " * (-len(data) % 4)
+    return (struct.pack("<4sIII4s", b"glTF", 2, 28 + len(data) + len(binary), len(data), b"JSON")
+            + data + struct.pack("<I4s", len(binary), b"BIN\x00") + bytes(binary))
+
+
+@unittest.skipUnless(GODOT, "needs godot on PATH")
+class Animated(unittest.TestCase):
+    def test_planned_scene(self):
+        with tempfile.TemporaryDirectory() as d:
+            scene, reference = example(Path(d))
+            static = json.loads(check.compare(scene, reference, TITLE, godot=GODOT)[0])
+            self.assertNotIn("animation", static)
+            for rates, wanted in (([60], 60), ([25], 25)):
+                scene.write_bytes(animated(rates))
+                ref = json.loads(reference.read_text())
+                ref["scene_sha256"] = check.digest(scene.read_bytes())
+                reference.write_bytes(check.canonical(ref))
+                receipt = json.loads(check.compare(scene, reference, TITLE, godot=GODOT)[0])
+                self.assertEqual(receipt["animation"], {"policy": "linear-grid-v1", "bake_hz": wanted,
+                                                        "engine": "4.7.2"})
+                self.assertEqual(receipt["observed"]["meshes"], 1)
+            snap = Path(d)/"snap"
+            snap.mkdir()
+            args = check.snapshot(snap, animated([60]), {"eye": [0, 0, 4]}, check.animation(animated([60]), GODOT))
+            self.assertEqual(args, ["--", str(snap/"scene.glb"), "--pose", str(snap/"pose.json"),
+                                    "--plan", str(snap/"plan.json")])
+            self.assertEqual(json.loads((snap/"plan.json").read_text())["bake_hz"], 60)
+            self.assertEqual(check.snapshot(snap, triangle(), {}), ["--", str(snap/"scene.glb"),
+                                                                     "--pose", str(snap/"pose.json")])
+            # What the planner cannot settle loads at the engine's own rate by default, with the policy in the
+            # receipt, and is refused before Godot runs in strict mode.
+            for blob, pattern in ((animated([60, 25]), "animation plan: no bake rate"),
+                                  (animated([60], "STEP"), "animation plan: unsupported STEP interpolation"),
+                                  (animated([60], times=(0, 2/60, 1/60)),
+                                   "animation plan: accessor [0-9]+ key 2: times must increase strictly")):
+                scene.write_bytes(blob)
+                ref = json.loads(reference.read_text())
+                ref["scene_sha256"] = check.digest(blob)
+                reference.write_bytes(check.canonical(ref))
+                receipt = json.loads(check.compare(scene, reference, TITLE, godot=GODOT)[0])
+                self.assertEqual(receipt["animation"], {"policy": "engine-default", "bake_hz": 0, "engine": "4.7.2"})
+                self.assertEqual(receipt["observed"]["meshes"], 1)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    check.compare(scene, reference, TITLE, godot="/nonexistent/godot", mode="strict")
+
+
+    def test_animated_when_the_pin_differs(self):
+        """The Godot that runs need not be Loom's pin: with the pin read as 4.6.0, an animated scene passes and its
+        receipt names the version that Godot reports."""
+        with tempfile.TemporaryDirectory() as d:
+            scene, reference = example(Path(d))
+            scene.write_bytes(animated([60]))
+            ref = json.loads(reference.read_text())
+            ref["scene_sha256"] = check.digest(scene.read_bytes())
+            reference.write_bytes(check.canonical(ref))
+            with patch.object(check.anim_plan, "pinned_engine", return_value="4.6.0"):
+                receipt = json.loads(check.compare(scene, reference, TITLE, godot=GODOT)[0])
+            self.assertEqual(receipt["animation"], {"policy": "linear-grid-v1", "bake_hz": 60,
+                                                    "engine": check.anim_plan.godot_version(GODOT)})
 
 
 @unittest.skipUnless(GODOT, "needs godot on PATH")
@@ -136,6 +221,19 @@ class Import(unittest.TestCase):
             self.assertEqual(len(list(out.glob("*.json"))), 1)
             title.write_text(json.dumps(dict(TITLE, program_sha256="")))
             self.assertEqual(check.main(["--title", str(title), "--local", str(local), "--out", str(out)]), 2)
+            # Strict mode on the command line: the reason is printed, and nothing is kept.
+            title.write_text(json.dumps(TITLE))
+            mixed = animated([60, 25])
+            scene.write_bytes(mixed)
+            ref = json.loads(scene.with_suffix(".json").read_text())
+            ref["scene_sha256"] = check.digest(mixed)
+            scene.with_suffix(".json").write_bytes(check.canonical(ref))
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(check.main(["--title", str(title), "--local", str(local), "--out", str(root/"strict"),
+                                             "--godot", "/nonexistent/godot", "--anim-plan", "strict"]), 2)
+            self.assertIn("Scene rejected: animation plan: no bake rate up to 120 Hz", err.getvalue())
+            self.assertFalse((root/"strict").exists())
 
 
 class Offline(unittest.TestCase):

@@ -236,6 +236,31 @@ class Psarc(unittest.TestCase):
         self.assertEqual(len(a.entries), 3001)
         self.assertLess(steps[0], 200000)
 
+    def test_the_block_table_takes_little_memory(self):
+        """Every size in the table was a Python object, 40 times what the table takes in the file."""
+        for block_size, width in ((1 << 16, 2), (1 << 17, 3), (1 << 25, 4)):
+            count = 1 << 18
+            rows = [(bytes(16), 0, 1000)]
+            craft(self.path(), [bytes(1000)], rows, block_size=block_size)
+            small = self.bytes_of(self.path())
+            end = struct.unpack_from(">I", small, 12)[0]
+            shift = count * width                                                # more blocks, which no entry uses
+            with open(self.path("wide.psarc"), "wb") as stream:
+                table = bytearray(small[:end])
+                struct.pack_into(">I", table, 12, end + shift)
+                for row in (32, 62):
+                    offset = int.from_bytes(table[row + 25:row + 30], "big") + shift
+                    table[row + 25:row + 30] = offset.to_bytes(5, "big")
+                stream.write(table + (1000).to_bytes(width, "big") * count + small[end:])
+            if not tracemalloc.is_tracing():
+                tracemalloc.start()
+                self.addCleanup(tracemalloc.stop)
+            tracemalloc.reset_peak()
+            before = tracemalloc.get_traced_memory()[0]
+            with self.subTest(width=width), psarc.Archive(self.path("wide.psarc")) as a:
+                self.assertEqual((a.width, a.read(1)), (width, bytes(1000)))
+                self.assertLess(tracemalloc.get_traced_memory()[1] - before, 20 * count)       # 20 bytes a block
+
     def test_a_stored_size_of_0_is_a_whole_block(self):
         whole = self.bytes_of(craft(self.path(), [bytes(65536)], [(bytes(16), 0, 65536)]))
         with psarc.Archive(self.path()) as a:                                    # to the last byte of the file

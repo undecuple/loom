@@ -59,22 +59,22 @@ id is defined in [`lift/ppu`](../../lift/ppu/README.md#the-lifter-pin-id)). A `#
 without a pin an error, in the doctor and in the build's check alike:
 
     # require-pinned
-    0001A2B0  # ppu-pin=0c6400d3c3bf the frame limiter, a typed override
-    setjmp 0001C000 status=8  # ppu-pin=0c6400d3c3bf
+    0001A2B0  # ppu-pin=273fbfcbcc0a the frame limiter, a typed override
+    setjmp 0001C000 status=8  # ppu-pin=273fbfcbcc0a
 
 Older and newer come from the git history of `lift/<lifter>/PINNED.txt`, in the doctor's own Loom and the port's
 copy. Without git (an archive) only the current pin is known, so any other pin reads as unknown; all three are a FAIL.
 An excerpt, with one row planted at a pin Loom doesn't know, one without a pin, and one carried file edited:
 
     pins:
-      ok   lift/ppu: the carried lifter matches its record, lifter pin 0c6400d3c3bf (25 patches and files)
+      ok   lift/ppu: the carried lifter matches its record, lifter pin 273fbfcbcc0a (29 patches and files)
       FAIL the carried lifter differs from its pin: lift/spu/ps3recomp/tools/spu_lifter.py
-      ok   overrides ../lift/overrides.txt: 1 of 3 rows reviewed at lift/ppu's pin 0c6400d3c3bf
+      ok   overrides ../lift/overrides.txt: 1 of 3 rows reviewed at lift/ppu's pin 273fbfcbcc0a
       FAIL overrides ../lift/overrides.txt: 0x0001A400: reviewed against lifter pin 0123456789ab, a pin this Loom
-           doesn't know (lift/ppu is at 0c6400d3c3bf): the build will refuse this; re-review the row at
-           0c6400d3c3bf and set ppu-pin=0c6400d3c3bf
+           doesn't know (lift/ppu is at 273fbfcbcc0a): the build will refuse this; re-review the row at
+           273fbfcbcc0a and set ppu-pin=273fbfcbcc0a
       WARN overrides ../lift/overrides.txt: setjmp 0x0001C000: no ppu-pin= (the lifter pin it was reviewed
-           against); review it at 0c6400d3c3bf and set ppu-pin=0c6400d3c3bf
+           against); review it at 273fbfcbcc0a and set ppu-pin=273fbfcbcc0a
 
 ## Tests
 

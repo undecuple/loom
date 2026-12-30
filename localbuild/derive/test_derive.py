@@ -448,6 +448,106 @@ class Derive(unittest.TestCase):
         self.assertIn("missing input up", text)
         self.assertEqual(self.built(), ["lift"])
 
+    def named_scene(self):
+        """A converter that, like a level reader, names its scene after the file it is given."""
+        namer = ("import os, sys, pathlib; "
+                 "pathlib.Path(sys.argv[2]).write_text(os.path.basename(sys.argv[1]).split('.')[0])")
+        self.write(self.inputs, "USRDIR/level.core", "same bytes")
+        self.write(self.inputs, "USRDIR/other.core", "same bytes")              # a copy under a new stem
+        self.steps["steps"] = [{"id": "scene", "version": "1", "cmd": [sys.executable, "-c", namer, "{in:core}",
+                                                                       "{out}/scene.txt"],
+                                "inputs": {"core": "input:USRDIR/level.core"}, "outputs": ["scene.txt"]}]
+        self.save()
+
+    def scene(self, work=None):
+        with open(os.path.join(work or self.work, "scene", "scene.txt")) as stream:
+            return stream.read()
+
+    def test_renamed_input_reruns_the_step(self):
+        self.named_scene()
+        self.assertEqual(self.do("run")[0], 0)
+        self.assertEqual(self.scene(), "level")
+        self.steps["steps"][0]["inputs"] = {"core": "input:USRDIR/other.core"}    # same hash, new name
+        self.save()
+        rc, text = self.do("plan", "--rehash")
+        self.assertEqual(self.states(text), {"scene": "run"}, text)
+        self.assertIn("input name core changed", text)
+        self.assertEqual(self.do("run", "--rehash")[0], 0)
+        self.assertEqual(self.scene(), "other")
+        clean = os.path.join(self.tmp, "clean", "derived")                       # what a fresh conversion makes
+        self.assertEqual(self.cli("run", "--steps", os.path.join(self.repo, "steps.json"), "--inputs",
+                                  self.inputs, "--work", clean)[0], 0)
+        self.assertEqual(self.scene(clean), self.scene())
+        self.assertEqual(self.states(self.do("plan")[1]), {"scene": "ok"})
+
+    def test_role_pointing_at_a_renamed_file_reruns_the_step(self):
+        self.named_scene()
+        self.steps["steps"][0]["inputs"] = {"core": "input:core"}                # the reference itself stays
+        self.save()
+        args = ("--steps", os.path.join(self.repo, "steps.json"), "--work", self.work)
+        level, other = (os.path.join(self.inputs, "USRDIR", n) for n in ("level.core", "other.core"))
+        self.assertEqual(self.cli("run", *args, "--input", f"core={level}")[0], 0)
+        rc, text = self.cli("plan", *args, "--input", f"core={other}")
+        self.assertEqual(self.states(text), {"scene": "run"}, text)
+        self.assertIn("input name core changed", text)
+        self.assertEqual(self.cli("run", *args, "--input", f"core={other}")[0], 0)
+        self.assertEqual(self.scene(), "other")
+        moved = os.path.join(self.tmp, "moved")                                  # the same name elsewhere: no rerun
+        os.makedirs(moved)
+        shutil.copy2(other, os.path.join(moved, "other.core"))
+        rc, text = self.cli("plan", *args, "--input", f"core={os.path.join(moved, 'other.core')}")
+        self.assertEqual(self.states(text), {"scene": "ok"}, text)
+
+    def test_record_without_input_names_reruns_once(self):
+        self.named_scene()
+        self.do("run")
+        path = os.path.join(self.work, "scene", derive.RECORD)
+        with open(path) as stream:
+            record = json.load(stream)
+        self.assertEqual(record.get("input_names"), {"core": {"ref": "input:USRDIR/level.core",
+                                                              "file": "level.core"}})
+        del record["input_names"]                                                # as an older derive wrote it
+        with open(path, "w") as stream:
+            json.dump(record, stream)
+        rc, text = self.do("plan")
+        self.assertEqual(self.states(text), {"scene": "run"}, text)
+        self.assertIn("input name core changed", text)
+        self.assertEqual(self.do("run")[0], 0)
+        self.assertEqual(self.states(self.do("plan")[1]), {"scene": "ok"})       # once
+
+    def test_adopted_record_without_input_names_keeps_its_output(self):
+        self.named_scene()
+        made = os.path.join(self.tmp, "earlier-scene")
+        self.write(made, "scene.txt", "made earlier")                            # the step would write "level"
+        self.assertEqual(self.do("adopt", "--step", "scene", "--from", made)[0], 0)
+        path = os.path.join(self.work, "scene", derive.RECORD)
+        with open(path) as stream:
+            record = json.load(stream)
+        names = record.pop("input_names", None)
+        self.assertEqual(names, {"core": {"ref": "input:USRDIR/level.core", "file": "level.core"}})
+        with open(path, "w") as stream:                                          # as an older derive adopted it
+            json.dump(record, stream)
+        rc, text = self.do("plan")
+        self.assertEqual(self.states(text), {"scene": "ok"}, text)
+        self.assertIn("adopted before input names were recorded", text)
+        with open(path) as stream:
+            self.assertNotIn("input_names", json.load(stream))                   # plan writes nothing
+        rc, text = self.do("run")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(self.scene(), "made earlier")                           # kept, not rerun
+        self.assertIn("named    scene            input names recorded for the adopted step; not rerun", text)
+        with open(path) as stream:
+            record = json.load(stream)
+        self.assertEqual((record.get("input_names"), record["adopted"]["from"]), (names, made))
+        rc, text = self.do("plan")
+        self.assertEqual(self.states(text), {"scene": "ok"}, text)
+        self.assertIn("up to date", text)
+        self.assertNotIn("adopted before", text)
+        self.assertFalse(os.path.exists(os.path.join(self.work, ".derive-names.tmp")))
+        self.write(self.inputs, "USRDIR/level.core", "new bytes")                # then it reruns as usual
+        self.assertEqual(self.do("run")[0], 0)
+        self.assertEqual(self.scene(), "level")
+
     def test_hash_cache_skips_unchanged_files(self):
         derive.RACY_NS = 0
         try:
@@ -508,6 +608,107 @@ class Derive(unittest.TestCase):
             self.assertEqual(rc, 2, bad)
         rc, text = self.cli("plan", *args, "--input", f"game={game}", "--input", f"game={disc}")
         self.assertIn("given twice", text)
+
+    def linked(self, kind):
+        """levels/textures inside the levels input folder: a link to a file or a folder outside it."""
+        target = os.path.join(self.tmp, "elsewhere", "textures")
+        if kind == "folder":
+            self.write(target, "colour.txt", "red")
+        else:
+            self.write(os.path.dirname(target), "textures", "red")
+        os.symlink(target, os.path.join(self.inputs, "USRDIR", "levels", "textures"))
+        return target
+
+    def test_linked_subfolder_in_an_input_folder_is_refused(self):
+        self.assertEqual(self.do("run")[0], 0)
+        self.linked("folder")
+        for action in ("plan", "run"):                                        # never "up to date" through it
+            rc, text = self.do(action, "--rehash")
+            self.assertEqual(rc, 2, (action, text))
+            self.assertIn("textures is a linked folder inside an input folder; derive never follows it: link the "
+                          "folder itself as a top-level input instead", text, action)
+            self.assertNotIn("up to date", text, action)
+        self.assertEqual(self.runs(), ["rtti", "lift", "levels"])            # nothing reran on a partial view
+
+    def test_linked_file_in_an_input_folder_is_refused(self):
+        self.linked("file")
+        rc, text = self.do("plan")
+        self.assertEqual(rc, 2, text)
+        self.assertIn("textures is a link", text)
+
+    def test_linked_subfolder_in_a_tool_is_refused(self):
+        kit = os.path.join(self.tmp, "kit")
+        self.write(kit, "bin/conv.py", TOOL)
+        self.write(self.tmp, "elsewhere/lib/helper.py", "x = 1")
+        os.symlink(os.path.join(self.tmp, "elsewhere", "lib"), os.path.join(kit, "lib"))
+        self.steps["steps"] = [{"id": "rtti", "version": "1", "tools": ["kit"],
+                                "cmd": ["python3", "{tool:kit}/bin/conv.py", "{in:eboot}", "{out}/rtti.json"],
+                                "inputs": {"eboot": "input:USRDIR/EBOOT.ELF"}, "outputs": ["rtti.json"]}]
+        self.save()
+        rc, text = self.do("plan", "--tool", f"kit={kit}")
+        self.assertEqual(rc, 2, text)
+        self.assertIn("lib is a linked folder inside a tool folder; derive never follows it: copy its files into the "
+                      "tool folder, or declare it as an input of the step instead", text)
+        self.assertNotIn("top-level input", text)
+
+    def test_linked_folder_in_an_output_needs_force(self):
+        # An earlier derive skipped linked folders, so a step folder may hold one: plan and run say what to do, and
+        # run --force replaces the step's outputs, removing the link itself and never what it points to.
+        self.steps["steps"].append({"id": "pack", "version": "1", "inputs": {"lift": "step:lift/lift"},
+                                    "cmd": ["python3", "tools/conv.py", "{in:lift}", "{out}/pack.txt"],
+                                    "outputs": ["pack.txt"]})
+        self.save()
+        self.assertEqual(self.do("run")[0], 0)
+        sentinel = os.path.join(self.tmp, "elsewhere", "kept")
+        self.write(sentinel, "keep.txt", "keep")
+        link = os.path.join(self.work, "lift", "lift", "extra")
+        os.symlink(sentinel, link)
+        advice = (f"{link} is a linked folder in step lift's outputs; derive never follows it: run --force to rerun "
+                  f"the step (the link itself is removed, never what it points to)")
+        rc, text = self.do("plan")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(self.states(text), {"rtti": "ok", "lift": "blocked", "levels": "ok", "pack": "blocked"}, text)
+        self.assertIn(advice, text)
+        self.assertIn("missing input lift (step lift's outputs hold a link)", text)
+        self.assertNotIn("top-level input", text)
+        rc, text = self.do("run")
+        self.assertEqual(rc, 2, text)
+        self.assertIn(advice, text)
+        self.assertEqual(self.runs(), ["rtti", "lift", "levels", "pack"])          # nothing reran
+        rc, text = self.do("run", "--force")
+        self.assertEqual(rc, 0, text)
+        self.assertIn(f"forced; {link} is removed as a link, never followed", text)
+        self.assertEqual(self.runs()[4:], ["rtti", "lift", "levels", "pack"])
+        self.assertTrue(os.path.isfile(os.path.join(sentinel, "keep.txt")))       # what it pointed to survives
+        self.assertFalse(os.path.lexists(link))
+        self.assertEqual(set(self.states(self.do("plan")[1]).values()), {"ok"})
+
+    def test_link_a_step_writes_keeps_nothing(self):
+        sentinel = os.path.join(self.tmp, "elsewhere", "kept")
+        self.write(sentinel, "keep.txt", "keep")
+        self.write(self.repo, "tools/linker.py", "import os, sys; os.makedirs(sys.argv[2]); "
+                   "os.symlink(sys.argv[1], os.path.join(sys.argv[2], 'extra'))")
+        self.steps["steps"] = [{"id": "lift", "version": "1", "outputs": ["lift"],
+                                "cmd": ["python3", "tools/linker.py", sentinel, "{out}/lift"]}]
+        self.save()
+        rc, text = self.do("run")
+        self.assertEqual(rc, 2, text)
+        self.assertIn("extra is a linked folder among the files for step lift; nothing kept", text)
+        self.assertEqual([n for n in os.listdir(self.work) if n.startswith(".lift.")], [])   # staging removed
+        self.assertTrue(os.path.isfile(os.path.join(sentinel, "keep.txt")))
+
+    def test_input_that_is_itself_a_link_is_followed(self):
+        real = os.path.join(self.tmp, "elsewhere", "levels")
+        self.write(real, "a.lvl", "level a")
+        shutil.rmtree(os.path.join(self.inputs, "USRDIR", "levels"))
+        os.symlink(real, os.path.join(self.inputs, "USRDIR", "levels"))     # the player's choice: allowed
+        rc, text = self.do("run")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(self.states(self.do("plan")[1])["levels"], "ok")
+        self.write(real, "sub/b.lvl", "level b")                              # a change behind the link
+        rc, text = self.do("plan", "--rehash")
+        self.assertEqual(self.states(text)["levels"], "run", text)
+        self.assertIn("input levels changed", text)
 
     def test_named_tools_are_passed_and_recorded(self):
         kit = os.path.join(self.tmp, "kit")

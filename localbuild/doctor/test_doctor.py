@@ -17,6 +17,7 @@ import sys
 import tempfile
 import unittest
 from collections import namedtuple
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -66,6 +67,10 @@ def gpu():
 
 class Doctor(unittest.TestCase):
     def setUp(self):
+        # Fixed user and host names: the report scrubs the machine's own names as whole words, so a machine called
+        # "loom" would turn the tool's name in the expected text into a placeholder.
+        self.enterContext(mock.patch("getpass.getuser", return_value="player-user"))
+        self.enterContext(mock.patch("socket.gethostname", return_value="player-host"))
         self.dir = tempfile.mkdtemp(prefix="doctor-test.")
         self.game = self.folder("player-game-folder", {"PS3_GAME/USRDIR/data.bin": b"level data " * 50,
                                                        "PS3_GAME/USRDIR/EBOOT.ELF": b"\x7fELF" + b"\0" * 60})

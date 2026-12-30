@@ -28,7 +28,9 @@ A title declares its steps in steps.json (in its own repository); the tools them
   part is a role given with --input ROLE=PATH, the rest is under that PATH ("input:disc" is PATH itself); otherwise
   REL is under --inputs. "step:ID/REL" is an earlier step's output: one it declares, or a path inside a declared
   folder. Steps run in dependency order; a cycle or unknown reference is refused. An input may itself be a link
-  (the player's choice); links inside an input folder are not.
+  (the player's choice); links inside an input folder (to a file or a folder) are refused, never skipped, and so are
+  links inside a tool's folder. A link left in a step's own folder (an earlier derive skipped linked folders) blocks
+  the step until run --force replaces its outputs; the old folder is removed without following links.
 - tools: programs the build fetched at a pinned version (Spindle, Blender, a lifter), named by the step and given
   with --tool NAME=PATH. {tool:NAME} is the tool's real path, and PORT_TOOL_<NAME> is set for each declared tool.
   The tool's content hash is recorded (a folder skips .git, __pycache__ and *.pyc), so a new pin reruns the step.
@@ -45,8 +47,11 @@ A title declares its steps in steps.json (in its own repository); the tools them
   the two, the next plan, run or adopt restores it (or, when the new one was already in place, removes the old).
   adopt --move links the files into the staged folder and removes the originals only once they are published.
 - Each finished step records WORK/ID/.derive.json: the step's version and argv, the sha256 of each input, tool file
-  and named tool, and the sha256 of every output file. Hashes are cached in WORK/.derive-hashes.json by path, size,
-  inode, mtime and ctime, so an unchanged 10 GB archive is hashed once, not on every plan; --rehash ignores the cache. `plan` lists what would run and why, without running anything; `run`
+  and named tool, each input's reference and the file name the tool is given (a renamed copy of an input file reruns
+  the step; a record written before the names were kept reruns once, except that an adopted one keeps its output
+  and run only writes the names into it), and the sha256 of every output file. Hashes are cached in
+  WORK/.derive-hashes.json by path, size, inode, mtime and ctime, so an unchanged 10 GB archive is hashed once, not on
+  every plan; --rehash ignores the cache. `plan` lists what would run and why, without running anything; `run`
   reruns a step only when its record no longer matches (or with --force), and then every step after it that uses it.
   Before any step starts, every input, tool file and tool is checked; only an input an earlier step in this run makes
   may be missing then, and it is checked again after that step, before the step that uses it.
@@ -85,6 +90,8 @@ PLACEHOLDER = re.compile(r"\{(in:[A-Za-z_][A-Za-z0-9_]*|tool:[A-Za-z_][A-Za-z0-9
 RECORD = ".derive.json"
 MARK = ".port-derived"
 CACHE = ".derive-hashes.json"
+NAMES_TMP = ".derive-names.tmp"
+ADOPTED_NAMES = "up to date; adopted before input names were recorded: run records them without rerunning"
 KEYS = {"id", "version", "cmd", "tool_files", "tools", "inputs", "outputs", "timeout"}
 TOOL_SKIP_DIRS = {".git", "__pycache__"}
 RACY_NS = 2_000_000_000  # a file changed this recently is hashed but not cached
@@ -92,6 +99,26 @@ RACY_NS = 2_000_000_000  # a file changed this recently is hashed but not cached
 
 class Refused(Exception):
     pass
+
+
+class Linked(Refused):
+    """A link inside a folder derive hashes. The message says what to do, which depends on whose folder it is."""
+
+    def __init__(self, path, folder, what, sid=None):
+        kind = "linked folder" if os.path.isdir(path) else "link"
+        self.path, self.what = path, what
+        if what == "input":
+            advice = (f"is a {kind} inside an input folder; derive never follows it: link the folder itself as a "
+                      f"top-level input instead" if kind == "linked folder" else f"is a link inside an input folder")
+        elif what == "tool":
+            advice = (f"is a {kind} inside a tool folder; derive never follows it: copy its files into the tool "
+                      f"folder, or declare it as an input of the step instead")
+        elif what == "output":
+            advice = (f"is a {kind} in step {sid}'s outputs; derive never follows it: run --force to rerun the step "
+                      f"(the link itself is removed, never what it points to)")
+        else:
+            advice = f"is a {kind} among the files for step {sid}; nothing kept: write the files themselves"
+        super().__init__(f"{path} {advice}")
 
 
 def relative(rel, what):
@@ -198,7 +225,7 @@ class Hasher:
             self.seen[real] = key + [digest]
         return digest
 
-    def path(self, path, follow=False, skip=False):
+    def path(self, path, follow=False, skip=False, what="input"):
         """A file's sha256, or "dir:" + the hash of a folder's sorted file list; None when missing.
 
         follow: the path itself may be a link (an input the player pointed at). Links inside a folder are refused.
@@ -211,21 +238,27 @@ class Hasher:
             return self.file(path)
         if os.path.isdir(path):
             whole = hashlib.sha256()
-            for rel, digest in sorted(self.tree(path, skip).items()):
+            for rel, digest in sorted(self.tree(path, skip, what).items()):
                 whole.update(f"{rel}\0{digest}\n".encode())
             return "dir:" + whole.hexdigest()
         return None
 
-    def tree(self, folder, skip=False):
+    def tree(self, folder, skip=False, what="input", sid=None):
+        """{relative path: sha256} of every file under folder. what (input, tool, output: an existing step folder,
+        staged: a step's new files) only picks the advice when a link is found."""
         out = {}
         for base, dirs, files in os.walk(folder):
             dirs[:] = sorted(d for d in dirs if not (skip and d in TOOL_SKIP_DIRS))
+            for name in dirs:  # os.walk lists a linked folder but never enters it: refuse it rather than skip it
+                path = os.path.join(base, name)
+                if os.path.islink(path):
+                    raise Linked(path, folder, what, sid)
             for name in files:
                 if name in (RECORD, MARK, CACHE) or (skip and name.endswith(".pyc")):
                     continue
                 path = os.path.join(base, name)
                 if os.path.islink(path):
-                    raise Refused(f"{path} is a link")
+                    raise Linked(path, folder, what, sid)
                 out[os.path.relpath(path, folder).replace(os.sep, "/")] = self.file(path)
         return out
 
@@ -260,8 +293,8 @@ class Context:
         return os.path.join(self.inputs, rel) if self.inputs else None
 
 
-def file_hashes(folder, hasher):
-    return hasher.tree(folder)
+def file_hashes(folder, hasher, what="output", sid=None):
+    return hasher.tree(folder, what=what, sid=sid)
 
 
 def resolve(step, ctx):
@@ -276,25 +309,40 @@ def resolve(step, ctx):
     return paths
 
 
-def wanted_record(step, ctx):
+def wanted_record(step, ctx, held=None):
+    """held, if given, collects the inputs an earlier step made whose folder holds a link: their hash is None, like
+    a missing input, so a step that a forced rerun of that earlier step replaces waits for it instead of failing."""
     paths = resolve(step, ctx)
-    record = {"step": step["id"], "version": step["version"], "cmd": step["cmd"], "inputs": {}, "tool_files": {},
-              "tools": {}, "tool_paths": {}}
+    record = {"step": step["id"], "version": step["version"], "cmd": step["cmd"], "inputs": {}, "input_names": {},
+              "tool_files": {}, "tools": {}, "tool_paths": {}}
     for name, path in sorted(paths.items()):
-        record["inputs"][name] = ctx.hasher.path(path, follow=True) if path else None
+        try:
+            record["inputs"][name] = ctx.hasher.path(path, follow=True) if path else None
+        except Linked:
+            if held is None or not step["inputs"][name].startswith("step:"):
+                raise
+            record["inputs"][name] = None
+            held[name] = step["inputs"][name].partition(":")[2].partition("/")[0]
+        # A converter may name its result after the file it is given (a scene called after its source), so the
+        # reference and that file name are part of the key: a renamed copy with the same bytes reruns the step.
+        # A folder's own name is not (a role folder can move); the names inside it are in its hash.
+        record["input_names"][name] = {"ref": step["inputs"][name],
+                                       "file": os.path.basename(os.path.abspath(path))
+                                       if path and os.path.isfile(path) else None}
     for rel in step["tool_files"]:
-        record["tool_files"][rel] = ctx.hasher.path(os.path.join(ctx.repo, rel))
+        record["tool_files"][rel] = ctx.hasher.path(os.path.join(ctx.repo, rel), what="tool")
     for name in step["tools"]:
         where = ctx.tools.get(name)
-        record["tools"][name] = ctx.hasher.path(where, follow=True, skip=True) if where else None
+        record["tools"][name] = ctx.hasher.path(where, follow=True, skip=True, what="tool") if where else None
         record["tool_paths"][name] = where
     return record, paths
 
 
-def status(step, ctx, changed):
+def status(step, ctx, changed, force=False):
     """(state, reason): state is "ok", "run" or "blocked"."""
     work = ctx.work
-    record, paths = wanted_record(step, ctx)
+    held = {}
+    record, paths = wanted_record(step, ctx, held)
     pending, missing = {}, []    # pending: made by an earlier step that runs first, rechecked before this one runs
     for name, digest in record["inputs"].items():
         if digest is None:
@@ -303,7 +351,7 @@ def status(step, ctx, changed):
             if kind == "step" and dep in changed:
                 pending[name] = dep
             else:
-                missing.append(name)
+                missing.append(f"{name} (step {held[name]}'s outputs hold a link)" if name in held else name)
     problems = []                # every independent file and tool is checked before any step starts
     if missing:
         problems.append(f"missing input {', '.join(missing)}")
@@ -333,7 +381,14 @@ def status(step, ctx, changed):
     for key, label in (("version", "tool version"), ("cmd", "command")):
         if done.get(key) != record[key]:
             return "run", f"{label} changed"
-    for group, label in (("inputs", "input"), ("tool_files", "tool file"), ("tools", "tool")):
+    # A step adopted before input names were recorded keeps its adopted output: its inputs still hash the same, and
+    # the operator vouched for the output. run writes the names into its record instead of rerunning it. Any other
+    # record without names reruns once.
+    unnamed = "input_names" not in done and isinstance(done.get("adopted"), dict)
+    for group, label in (("inputs", "input"), ("input_names", "input name"), ("tool_files", "tool file"),
+                         ("tools", "tool")):
+        if group == "input_names" and unnamed:
+            continue
         diff = sorted(k for k in set(record[group]) | set(done.get(group, {}))
                       if record[group].get(k) != done.get(group, {}).get(k))
         if diff:
@@ -342,10 +397,29 @@ def status(step, ctx, changed):
     for rel in step["outputs"]:
         if not os.path.exists(os.path.join(work, step["id"], rel)):
             return "run", f"output {rel} missing"
-    current = file_hashes(os.path.join(work, step["id"]), ctx.hasher)
+    try:
+        current = file_hashes(os.path.join(work, step["id"]), ctx.hasher, "output", step["id"])
+    except Linked as exc:        # left by an earlier derive, which skipped links: only a forced rerun replaces it
+        if force:
+            return "run", f"forced; {exc.path} is removed as a link, never followed"
+        return "blocked", str(exc)
     if current != outputs:
         return "run", "outputs changed since the run"
-    return "ok", "up to date"
+    return "ok", ADOPTED_NAMES if unnamed else "up to date"
+
+
+def record_names(step, ctx):
+    """Write the current input names into an adopted step's older record, leaving everything else as it was."""
+    path = os.path.join(ctx.work, step["id"], RECORD)
+    with open(path) as stream:
+        done = json.load(stream)
+    done["input_names"] = wanted_record(step, ctx)[0]["input_names"]
+    temp = os.path.join(ctx.work, NAMES_TMP)        # beside the step folders, so a crash leaves no file in one
+    with open(temp, "w") as stream:
+        json.dump(done, stream, indent=1)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temp, path)
 
 
 def select(steps, only):
@@ -364,7 +438,7 @@ def select(steps, only):
 def plan(steps, ctx, force=False):
     rows, changed = [], set()
     for step in steps:
-        state, reason = status(step, ctx, changed)
+        state, reason = status(step, ctx, changed, force)
         if force and state == "ok":
             state, reason = "run", "forced"
         if state == "run":
@@ -535,7 +609,11 @@ def run_step(step, ctx):
     if missing:
         shutil.rmtree(temp, ignore_errors=True)
         raise Refused(f"step {step['id']} left no {', '.join(missing)}; nothing kept")
-    record["outputs"] = file_hashes(temp, ctx.hasher)
+    try:
+        record["outputs"] = file_hashes(temp, ctx.hasher, "staged", step["id"])
+    except Linked:
+        shutil.rmtree(temp, ignore_errors=True)
+        raise
     record["unchanged"] = keep_times(temp, final, record["outputs"], ctx.hasher)
     record["seconds"] = round(time.monotonic() - start, 2)
     record["finished"] = time.strftime("%Y-%m-%d %H:%M %Z")
@@ -579,7 +657,11 @@ def adopt(step, ctx, source, move=False):
     except BaseException:
         shutil.rmtree(temp, ignore_errors=True)
         raise
-    record["outputs"] = file_hashes(temp, ctx.hasher)
+    try:
+        record["outputs"] = file_hashes(temp, ctx.hasher, "staged", step["id"])
+    except Linked:
+        shutil.rmtree(temp, ignore_errors=True)
+        raise
     record["unchanged"] = keep_times(temp, final, record["outputs"], ctx.hasher)
     record["adopted"] = {"from": os.path.abspath(source), "moved": move}
     record["finished"] = time.strftime("%Y-%m-%d %H:%M %Z")
@@ -834,6 +916,10 @@ def main(argv=None):
             for step, state, _ in rows:           # every folder a step will replace is the runner's own, first
                 if state == "run":
                     claim(step, ctx)
+            for step, state, reason in rows:
+                if state == "ok" and reason == ADOPTED_NAMES:
+                    record_names(step, ctx)
+                    print(f"named    {step['id']:16} input names recorded for the adopted step; not rerun")
             for step, state, _ in rows:
                 if state == "run":
                     record = run_step(step, ctx)

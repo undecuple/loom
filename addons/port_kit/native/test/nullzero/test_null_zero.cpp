@@ -91,7 +91,9 @@ struct Params { uint8_t b[32]; };
 static void be32(uint8_t* p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
 static uint32_t rd32(const uint8_t* p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 
-enum Mode : uint32_t { NORMAL = 0, REFUSE = 1, READ_ONLY = 2, TOO_MANY = 3, WRAP = 4 };
+enum Mode : uint32_t { NORMAL = 0, REFUSE = 1, READ_ONLY = 2, TOO_MANY = 3, WRAP = 4, MANY = 5, OVER_LIMIT = 6 };
+
+constexpr size_t kMany = 201;  // outputs of the MANY mode: 8 bytes every 32, more than one call's first room
 
 static Params params(uint32_t size1, uint32_t size2, Mode mode = NORMAL, uint32_t out1 = (uint32_t)kOut1) {
     Params p{};
@@ -108,6 +110,11 @@ static int outputs(const pk_job_args* a, pk_sg_range* out, size_t max) {
         for (size_t i = 0; i < max; i++) out[i] = {kOut1 + i, 1, PK_SG_WRITE};
         return (int)max;
     }
+    if (mode == MANY) {
+        for (size_t i = 0; i < kMany && i < max; i++) out[i] = {kOut1 + 32 * i, 8, PK_SG_WRITE};
+        return (int)kMany;
+    }
+    if (mode == OVER_LIMIT) return (int)PK_SG_RANGES_LIMIT + 1;
     if (max < 2) return -1;
     out[0] = {rd32(p + 0), rd32(p + 4), PK_SG_WRITE | PK_SG_READ};
     out[1] = {rd32(p + 8), rd32(p + 12), mode == READ_ONLY ? PK_SG_READ : PK_SG_WRITE};
@@ -193,9 +200,26 @@ int main() {
     }
     {   // too many ranges, a wrapping range
         Guest g;
-        CHECK("more than 32 ranges refused", run(&k_job_nz, g, params(1, 1, TOO_MANY)) == PK_JOB_EINVAL && g.puts == 0);
+        CHECK("a callback that fills any room refused", run(&k_job_nz, g, params(1, 1, TOO_MANY)) == PK_JOB_EINVAL &&
+              g.puts == 0 && g.log.find("named 33 ranges, then 34 when offered more room") != std::string::npos);
+        Guest o;
+        pk_job_args a{};
+        const Params over = params(1, 1, OVER_LIMIT);
+        a.key = kKey, a.params = over.b, a.params_size = sizeof over.b;
+        CHECK("more ranges than a local store has words refused", pk_nz_run(&k_job_nz, &a, &o.io) == PK_JOB_EINVAL &&
+              o.puts == 0 && o.log.find("named 65537 ranges, over the 65536 words") != std::string::npos);
         Guest h;
         CHECK("wrapping range refused", run(&k_job_nz, h, params(1, 1, WRAP)) == PK_JOB_EINVAL && h.puts == 0);
+    }
+    {   // 201 outputs: every one zeroed, the bytes between them kept
+        Guest g;
+        const Params p = params(1, 1, MANY);
+        for (size_t i = 0; i < kMany; i++) g.allowed.push_back({kOut1 + 32 * i, 8, PK_SG_WRITE});
+        pk_job_args a{};
+        a.key = kKey, a.params = p.b, a.params_size = sizeof p.b;
+        bool all = pk_nz_run(&k_job_nz, &a, &g.io) == PK_JOB_OK && g.puts == (int)kMany && g.outside_puts == 0;
+        for (size_t i = 0; i < kMany; i++) all = all && g.all(kOut1 + 32 * i, 8, 0) && g.all(kOut1 + 32 * i + 8, 24, 0xAA);
+        CHECK("201 outputs zeroed", all && g.completed_once(3));
     }
     {   // must fail: a missing completion, at registration and at run time
         pk_jobs_reset_for_tests();

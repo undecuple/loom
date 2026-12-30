@@ -79,6 +79,7 @@ files:
 | 0x00 | invalid |
 | 0x01 | kz2 |
 | 0x02 | kz3 |
+| 0x03 | reserved for a port in development |
 | 0x10 | rc1 |
 | 0x11-0x1F | reserved for later Ratchet & Clank titles |
 | 0x20 and up | free |
@@ -351,6 +352,7 @@ tree is byte for byte the frozen KZ3 port's current one apart from the two comme
 | `series.txt`, `patches/` | The patch series, in order. Each patch holds only its hunks in the carried files; the runtime parts of the original patches are left out |
 | `PINNED.txt`, `pinned.py` | The pin record and its check (`lift/ppu/pinned.py` on this folder); `--write` rewrites it; `--print-pin` prints the lifter pin id, by the same definition as [lift/ppu's](../ppu/README.md#the-lifter-pin-id), which a typed override reviewed against this lifter records as `spu-pin=` |
 | `exec_spu_lift.py` | The flake's `spu_lifter` check: a synthetic SPU program (hand-encoded, no game code) lifted, built with clang and a small harness, and run |
+| `exec_spu_fesd.py`, `fesd_daz.c`, `test_exec_spu_fesd.py` | The flake's `spu_fesd_daz` check: the carried `spu_fesd` on edge-case singles with x86 DAZ mode off and on, against a recorded table ([fesd and x86 DAZ mode](#fesd-and-x86-daz-mode)); the runner's own tests |
 | `test_spu_lifter.py` | The pin record, the series against the carried files, and the synthetic lift twice with identical output |
 | `NOTICE` | The credits for outside work in the series, with the MIT notice |
 
@@ -376,6 +378,7 @@ Loom's). `exec_spu_lift.py` has the smallest one a channel-free program needs.
     python3 lift/spu/pinned.py                     # the carried files and patches are the recorded ones
     python3 -m unittest discover -s lift/spu       # pin record, series, a lift of the synthetic program, determinism
     python3 lift/spu/exec_spu_lift.py              # clang (or $CC): the lifted program built and run
+    python3 lift/spu/exec_spu_fesd.py [--table]    # clang (or $CC): spu_fesd with x86 DAZ off and on
     python3 lift/ppu/pin_series.py --toolkit PS3RECOMP_CHECKOUT --commit ae92407bb1d899e3d32143e360fe6e6d4d8fa1b5 \
         --files lift/spu/files.txt --series lift/spu/series.txt --dir loom=lift/spu/patches --compare lift/spu/ps3recomp
 
@@ -389,11 +392,63 @@ must be caught.
 How the move was checked (2026-12-21): `pin_series.py --compare` of the pin plus the 36 KZ3 patches against the frozen
 KZ3 port's patched tree gave all ten files `same`; patch 9000 then changes two comments.
 
+### fesd and x86 DAZ mode
+
+The carried `spu_fesd` reads SPU words 0 and 2 (the high word of each doubleword, `_f32[0]` and `_f32[2]` of the
+`u128`), widens each with a plain C `(double)` cast and writes the two doubles high word first. Nothing in the helper
+flushes or tests for subnormals, so a subnormal single goes through the host's conversion (scalar `cvtss2sd` at
+`-O2 -msse4.1` with clang 21), and on x86 that reads it as a signed zero when the thread's MXCSR has DAZ (bit 6,
+`0x0040`) set. FTZ (bit 15, `0x8000`) does not touch this conversion: a widened single is never subnormal.
+
+`exec_spu_fesd.py` builds `fesd_daz.c` and runs the helper on 15 edge-case singles with DAZ clear and with DAZ set (FTZ
+clear both times), and asserts its recorded table. The table is for the flake's clang 21 on x86-64 (the first output
+line, `SPUFESD CC ...`, names the compiler that ran; `$CC` may carry a launcher, such as `ccache clang`). It records
+what the helper does today on the host; it is not a claim about what SPU hardware returns.
+
+| Input | DAZ off | DAZ on |
+|---|---|---|
+| `00000000`, `80000000` (+0, -0) | `0000000000000000`, `8000000000000000` | the same |
+| `00000001`, `80000001` (smallest subnormals) | `36a0000000000000`, `b6a0000000000000` | `0000000000000000`, `8000000000000000` |
+| `007fffff`, `807fffff` (largest subnormals) | `380fffffc0000000`, `b80fffffc0000000` | `0000000000000000`, `8000000000000000` |
+| `00800000`, `80800000` (smallest normals) | `3810000000000000`, `b810000000000000` | the same |
+| `3f800000`, `c0200000` (1.0, -2.5) | `3ff0000000000000`, `c004000000000000` | the same |
+| `7f800000`, `ff800000` (infinities) | `7ff0000000000000`, `fff0000000000000` | the same |
+| `7fc00000`, `7f800001`, `ffc00001` (NaNs) | `7ff8000000000000`, `7ff8000020000000`, `fff8000020000000` | the same |
+
+Each sample puts a row's input in word 0 and the next row's input in word 2, so each result doubleword is checked
+against the input of its own word. The operands pass through volatile memory and a function that is not inlined, so
+nothing is folded at build time and the conversion stays between the MXCSR write and the read-back. Also checked: DAZ
+and FTZ are clear at start (no fast-math start-up code), the control bits read back after each conversion are the ones
+set, and every input that is not subnormal gives the same result in both modes.
+
+Three planted faults, each a build of its own, run with every check: a DAZ-on run that leaves DAZ clear must fail
+exactly the four subnormal inputs, and copies of the helper that read word 0 for both doublewords or swap them must
+fail the table. (A golden value with one bit flipped is no longer a plant: it tested only the comparison in Python,
+which the helper faults now cover by changing the code under test.) The program's output is parsed strictly: an empty,
+unknown or malformed line, a missing start line or row, a SKIP on an x86 machine or a SKIP from only some builds is a
+`SPUFESD FAIL`, as are a `$CC` that does not split (an unbalanced quote) and a compiler or program that runs past
+its time limit; on a timeout the command's whole process group is stopped, so a launcher's compiler child goes too
+(on Windows only the launcher itself is killed). The group is stopped the same way on a SIGINT, SIGTERM or SIGHUP to
+the script (which on the last two prints `SPUFESD FAIL` and exits 1), since a command in its own session no longer gets
+the terminal's signals. From before the command starts until its group has ended these signals are only noted, and the
+first is raised then: one that comes as the command starts cannot leave it running, and a second one cannot spare a
+process that ignores TERM the KILL. Every wait is bounded, and a process that outlives SIGKILL is reported as
+`SPUFESD FAIL child <pid> did not exit after SIGKILL`, also when a signal was noted, rather than waited for, and no
+further build starts. Only on a machine that is not x86, with every build skipping,
+does it print `SPUFESD SKIP`. `test_exec_spu_fesd.py` covers the runner without a compiler: synthetic output from
+the table, malformed output of each kind, the SKIP rules, `$CC` with a launcher or an unbalanced quote, and a fake
+launcher whose compile starts a child and hangs: the check fails within its limit and neither process is left running,
+also when the wait is interrupted, when the runner gets SIGTERM or SIGHUP, when a signal comes the moment the command
+exists, or when a second SIGTERM comes while a launcher that ignores SIGTERM is being stopped; a stand-in for a process
+that outlives SIGKILL is reported without an unbounded wait, also with two SIGTERMs during the stop, and ends the run.
+
 ### Changing the lifter
 
 As for the PPU lifter: a change is a new patch at the end of `series.txt`, cut to the carried files, never an edit to
-`ps3recomp/` alone. Rebuild `ps3recomp/` with `pin_series.py --out`, run `pinned.py --write`, and show the change's
-effect on each title's SPU lift with [`lift/diff`](../diff).
+`ps3recomp/` alone. Build the tree into an empty folder with `pin_series.py --out FOLDER` (it refuses one that isn't
+empty), copy the changed files over `ps3recomp/`, run `pinned.py --write`, and show the change's effect on each title's
+SPU lift with [`lift/diff`](../diff). Whether a newer ps3recomp commit takes the series (both lifters at once) is what
+[`lift/upstream/check.py`](../upstream) reports.
 
 ### Origin audit
 

@@ -4,7 +4,9 @@
 #include "pk_stopgap.h"
 
 #include "pk_lockline.h"
+#include "pk_sg_ranges.hpp"
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -26,7 +28,7 @@ bool trace_on()
     return v && *v && std::strcmp(v, "0") != 0;
 }
 
-void trace_once(const pk_stopgap* sg)
+void trace_once(const pk_stopgap* sg, const pk_sg_range* ranges, size_t nranges)
 {
     static std::mutex mu;
     static std::set<uint32_t> seen;
@@ -37,12 +39,12 @@ void trace_once(const pk_stopgap* sg)
     }
     char line[160];
     std::snprintf(line, sizeof line, "stopgap %s (key %02x:%06x): %zu allowed ranges", sg->desc->name,
-                  sg->args->key >> 24, sg->args->key & 0xFFFFFFu, sg->nranges);
+                  sg->args->key >> 24, sg->args->key & 0xFFFFFFu, nranges);
     sg->io->log(sg->io->user, line);
-    for (size_t i = 0; i < sg->nranges; i++) {
+    for (size_t i = 0; i < nranges; i++) {
         std::snprintf(line, sizeof line, "stopgap %s:   0x%llx..0x%llx %s%s", sg->desc->name,
-                      (unsigned long long)sg->ranges[i].ea, (unsigned long long)(sg->ranges[i].ea + sg->ranges[i].size),
-                      sg->ranges[i].rights & PK_SG_READ ? "r" : "-", sg->ranges[i].rights & PK_SG_WRITE ? "w" : "-");
+                      (unsigned long long)ranges[i].ea, (unsigned long long)(ranges[i].ea + ranges[i].size),
+                      ranges[i].rights & PK_SG_READ ? "r" : "-", ranges[i].rights & PK_SG_WRITE ? "w" : "-");
         sg->io->log(sg->io->user, line);
     }
 }
@@ -83,15 +85,71 @@ const char* channel_name(uint32_t ch)
     }
 }
 
-/* The allow-list check: [ea, ea + size) wholly inside one range with `need`. */
+/* Every pairwise overlap of two lists, rights ANDed: writes the first `max`, returns how many there are (the count
+ * stops just over PK_SG_RANGES_LIMIT, which is refused). */
+size_t overlaps(const pk_sg_range* a, size_t na, const pk_sg_range* b, size_t nb, pk_sg_range* out, size_t max)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < na; i++)
+        for (size_t j = 0; j < nb; j++) {
+            const uint64_t lo = std::max(a[i].ea, b[j].ea);
+            const uint64_t hi = std::min(a[i].ea + a[i].size, b[j].ea + b[j].size);
+            const uint32_t rights = a[i].rights & b[j].rights;
+            if (hi <= lo || !rights) continue;
+            if (n < max) out[n] = pk_sg_range{lo, hi - lo, rights};
+            if (++n > PK_SG_RANGES_LIMIT) return n;
+        }
+    return n;
+}
+
+/* The spans of `ranges` that carry `right`, sorted, with overlapping and touching ones joined; returns how many. A
+ * range that wraps around allows nothing. */
+size_t spans_with(const pk_sg_range* ranges, size_t n, uint32_t right, pk_sg_span* out)
+{
+    size_t m = 0, k = 0;
+    for (size_t i = 0; i < n; i++)
+        if ((ranges[i].rights & right) && ranges[i].ea + ranges[i].size >= ranges[i].ea)
+            out[m++] = pk_sg_span{ranges[i].ea, ranges[i].ea + ranges[i].size};
+    std::sort(out, out + m, [](const pk_sg_span& a, const pk_sg_span& b) { return a.ea < b.ea; });
+#ifdef PK_STOPGAP_PLANT_RANGES_UNJOINED /* planted fault: sorted, but overlapping and touching spans stay apart */
+    return m;
+#endif
+    for (size_t i = 0; i < m; i++)
+        if (k && out[i].ea <= out[k - 1].end) out[k - 1].end = std::max(out[k - 1].end, out[i].end);
+        else out[k++] = out[i];
+    return k;
+}
+
+bool make_spans(pk_stopgap* sg, const pk_sg_range* ranges, size_t n)
+{
+    if (!n) return true;
+    sg->spans = (pk_sg_span*)std::malloc(2 * n * sizeof(pk_sg_span));
+    if (!sg->spans) return false;
+    sg->nread = spans_with(ranges, n, PK_SG_READ, sg->spans);
+    sg->nwrite = spans_with(ranges, n, PK_SG_WRITE, sg->spans + sg->nread);
+    return true;
+}
+
+/* [ea, end) wholly inside one of `n` sorted, disjoint spans. */
+bool inside(const pk_sg_span* spans, size_t n, uint64_t ea, uint64_t end)
+{
+    const pk_sg_span* after =
+        std::upper_bound(spans, spans + n, ea, [](uint64_t a, const pk_sg_span& s) { return a < s.ea; });
+    return after != spans && end <= after[-1].end;
+}
+
+/* The allow-list check: every byte of [ea, ea + size) allowed with each right in `need`. */
 bool allowed(const pk_stopgap* sg, uint64_t ea, uint64_t size, uint32_t need)
 {
+#ifdef PK_STOPGAP_PLANT_RANGES_UNCHECKED /* planted fault: the list is made and never asked */
+    return true;
+#endif
+#ifndef PK_STOPGAP_PLANT_RANGES_COPY_WRAPS /* planted fault: a copy past the last address is looked up by its wrapped end */
     if (ea + size < ea) return false;
-    for (size_t i = 0; i < sg->nranges; i++) {
-        const pk_sg_range& r = sg->ranges[i];
-        if ((r.rights & need) == need && ea >= r.ea && ea + size <= r.ea + r.size) return true;
-    }
-    return false;
+#endif
+    if ((need & PK_SG_READ) && !inside(sg->spans, sg->nread, ea, ea + size)) return false;
+    if ((need & PK_SG_WRITE) && !inside(sg->spans + sg->nread, sg->nwrite, ea, ea + size)) return false;
+    return true;
 }
 
 int copy(pk_stopgap* sg, bool get, uint32_t lsa, uint64_t ea, uint32_t size, const char* what)
@@ -365,34 +423,29 @@ int pk_sg_begin(pk_stopgap* sg, const pk_sg_desc* desc, const pk_job_args* args,
         return pk_sg_fatal(sg, PK_JOB_EINVAL, "parameter block of %u bytes does not fit LS at 0x%x", args->params_size,
                            desc->params_lsa);
     if (args->params_size) std::memcpy(ls + desc->params_lsa, args->params, args->params_size);
-    pk_sg_range dyn[PK_SG_MAX_RANGES];
-    int ndyn = -2;
+    char why[160];
+    pk_sg_range_list dyn, both;
+    const pk_sg_range* ranges = desc->ranges; /* the effective list: static, dynamic, or every pairwise overlap */
+    size_t nranges = desc->ranges ? desc->nranges : 0;
     if (desc->ranges_fn) {
-        ndyn = desc->ranges_fn(args, dyn, PK_SG_MAX_RANGES);
-        if (ndyn < 0 || ndyn > (int)PK_SG_MAX_RANGES)
-            return pk_sg_fatal(sg, PK_JOB_EINVAL, "the allow-list callback refused the parameter block");
-    }
-    if (desc->ranges && ndyn >= 0) { /* both: every pairwise overlap, rights ANDed */
-        for (size_t i = 0; i < desc->nranges; i++)
-            for (int j = 0; j < ndyn; j++) {
-                const uint64_t lo = desc->ranges[i].ea > dyn[j].ea ? desc->ranges[i].ea : dyn[j].ea;
-                const uint64_t hi_a = desc->ranges[i].ea + desc->ranges[i].size, hi_b = dyn[j].ea + dyn[j].size;
-                const uint64_t hi = hi_a < hi_b ? hi_a : hi_b;
-                const uint32_t rights = desc->ranges[i].rights & dyn[j].rights;
-                if (hi > lo && rights) {
-                    if (sg->nranges == PK_SG_MAX_RANGES)
-                        return pk_sg_fatal(sg, PK_JOB_EINVAL, "more than %u allowed ranges", PK_SG_MAX_RANGES);
-                    sg->ranges[sg->nranges++] = pk_sg_range{lo, hi - lo, rights};
-                }
+        if (!dyn.ask(desc->ranges_fn, args, PK_SG_MAX_RANGES, why, sizeof why))
+            return pk_sg_fatal(sg, PK_JOB_EINVAL, "the allow-list callback %s", why);
+        if (desc->ranges) {
+            nranges = overlaps(desc->ranges, desc->nranges, dyn.data, dyn.n, nullptr, 0);
+            if (!pk_sg_range_list::over_limit(nranges, why, sizeof why)) {
+                if (!both.reserve(nranges)) return pk_sg_fatal(sg, PK_JOB_EIO, "no memory for %zu allowed ranges", nranges);
+                overlaps(desc->ranges, desc->nranges, dyn.data, dyn.n, both.more.get(), nranges);
             }
-    } else if (desc->ranges) {
-        if (desc->nranges > PK_SG_MAX_RANGES)
-            return pk_sg_fatal(sg, PK_JOB_EINVAL, "more than %u allowed ranges", PK_SG_MAX_RANGES);
-        for (size_t i = 0; i < desc->nranges; i++) sg->ranges[sg->nranges++] = desc->ranges[i];
-    } else if (ndyn >= 0) {
-        for (int j = 0; j < ndyn; j++) sg->ranges[sg->nranges++] = dyn[j];
+            ranges = both.data;
+        } else {
+            ranges = dyn.data;
+            nranges = dyn.n;
+        }
     }
-    trace_once(sg);
+    if (pk_sg_range_list::over_limit(nranges, why, sizeof why))
+        return pk_sg_fatal(sg, PK_JOB_EINVAL, "the allow-list %s", why);
+    if (!make_spans(sg, ranges, nranges)) return pk_sg_fatal(sg, PK_JOB_EIO, "no memory for %zu allowed ranges", nranges);
+    trace_once(sg, ranges, nranges);
     return PK_JOB_OK;
 }
 
@@ -414,6 +467,15 @@ int pk_sg_end(pk_stopgap* sg)
         sg->io->log(sg->io->user, line);
     }
     return sg->status;
+}
+
+void pk_sg_release(pk_stopgap* sg)
+{
+#ifndef PK_STOPGAP_PLANT_RANGES_LEAK /* planted fault: each call's list is leaked */
+    std::free(sg->spans);
+#endif
+    sg->spans = nullptr;
+    sg->nread = sg->nwrite = 0;
 }
 
 int pk_sg_get(pk_stopgap* sg, uint32_t lsa, uint64_t ea, uint32_t size) { return copy(sg, true, lsa, ea, size, "get"); }
@@ -556,6 +618,7 @@ int pk_sg_run(const pk_sg_desc* desc, const pk_job_args* args, const pk_job_io* 
             if (st == PK_JOB_OK && rc != PK_JOB_OK) st = rc;
         }
         if (result) pk_sg_take_result(sg, result);
+        pk_sg_release(sg);
     }
     std::free(sg);
     std::free(ls);

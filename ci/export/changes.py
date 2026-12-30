@@ -10,6 +10,11 @@ finding not addressed under a "### Not yet addressed" heading. This fails (exit 
 the other, a row lacks a field, a status is not merged, open or not addressed, no changelog line of a fixed finding
 names its change, a finding not addressed sits elsewhere or a fixed one under that heading, a merged row's change is
 a pull request (or an open row's a commit), a fixed row names no test or control, or a listed path is not in the tree.
+It also fails when CHANGELOG.md has a release heading ("## <version>" or "## Unreleased", outside code blocks) twice,
+as two merged pull requests that each add "## Unreleased" leave it, or when "## Unreleased" is not the first one;
+each problem names its line numbers. Headings and code fences are read as CommonMark reads them: "##" after up to
+three spaces, then spaces or tabs; fences of three or more backticks or tildes, closed by the same character at least
+as long; and "## [Unreleased]" or "## [0.2.0] - date" is the same heading as the bare name.
 Exit 0 when they agree, 2 when a file is missing or unreadable. The last line is CHANGES OK or CHANGES FAIL with the
 first problem.
 """
@@ -48,10 +53,53 @@ def changelog_ids(text):
     return found
 
 
+# Read as CommonMark does: a fence is up to three spaces, then three or more backticks or tildes (a backtick fence's
+# info string holds no backtick); it closes on a run of the same character at least as long, with nothing after it but
+# spaces or tabs, or at the end of the file. A release heading is up to three spaces, "##", then one or more spaces or
+# tabs and the name; a name in brackets, as in "## [Unreleased]" or "## [0.2.0](link) - date", is the same heading as
+# the bare name.
+FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
+HEADING = re.compile(r" {0,3}##[ \t]+(.*)$")
+BRACKETED = re.compile(r"\[([^\]]+)\]")
+
+
+def heading_problems(text):
+    """Release headings ("## X ...", keyed by X without brackets, outside fenced code blocks) that repeat, and a
+    "## Unreleased" that is not the first one: [problem], each naming its lines."""
+    seen, order, out, fence = {}, [], [], None
+    for n, line in enumerate(text.splitlines(), 1):
+        m = FENCE.match(line)
+        if fence:
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not m.group(2).strip():
+                fence = None
+            continue
+        if m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
+            fence = m.group(1)
+            continue
+        m = HEADING.match(line)
+        words = m.group(1).split() if m else []
+        if not words:
+            continue
+        b = BRACKETED.match(words[0])
+        name = b.group(1) if b else words[0]
+        key = name.lower()
+        label = "Unreleased" if key == "unreleased" else name
+        if key in seen:
+            out.append(f'CHANGELOG.md: release heading "## {label}" appears twice (lines {seen[key]} and {n})')
+            continue
+        seen[key] = n
+        order.append((key, label, n))
+    if "unreleased" in seen and order[0][0] != "unreleased":
+        out.append(f'CHANGELOG.md: "## Unreleased" (line {seen["unreleased"]}) is not the first release heading '
+                   f'("## {order[0][1]}" at line {order[0][2]} comes first)')
+    return out
+
+
 def problems(root):
     try:
         with open(os.path.join(root, "CHANGELOG.md"), encoding="utf-8") as f:
-            log = changelog_ids(f.read())
+            text = f.read()
+        log = changelog_ids(text)
         with open(os.path.join(root, "docs", "changes.json"), encoding="utf-8") as f:
             index = json.load(f)
     except (OSError, ValueError) as e:
@@ -59,7 +107,7 @@ def problems(root):
     rows = index.get("findings") if isinstance(index, dict) else None
     if index.get("format") != "loom.changes/1" or not isinstance(rows, list):
         raise UsageError("docs/changes.json: not a loom.changes/1 file with a findings list")
-    out, seen = [], set()
+    out, seen = heading_problems(text), set()
     for n, row in enumerate(rows):
         if not isinstance(row, dict) or any(k not in row for k in FIELDS):
             out.append(f"row {n}: needs the fields {', '.join(FIELDS)}")

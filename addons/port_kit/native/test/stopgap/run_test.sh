@@ -7,6 +7,9 @@
 #   - test_stopgap_lockline: the lock-line follow-up (stores under the line stripes, spurs/pk_lockline.*): each PUTLLC
 #     class, stores racing the compare-and-swap, the stripe, and contention on a job array line and on the halves of a
 #     doubleword;
+#   - test_stopgap_ranges: allow-lists of any length (201 instances, one missing range, overlapping and touching ranges,
+#     none, the limit, callbacks written for 32); built with each planted fault, which must FAIL in the checks named
+#     here, and under ASan and UBSan, where a leaked list must FAIL too;
 #   - test_stopgap_dec: the test decrementer source (io->dec_read / dec_write), built with -DPK_SG_TEST_DECREMENTER
 #     (served reads, named differences, the gate's "in.dec" end to end, the capture wrapper) and without it (a player
 #     build: a source on the io is a named fatal), plus a planted build and the test build under ASan and UBSan;
@@ -48,6 +51,15 @@ build test_atomics_tsan -g -O1 -fsanitize=thread "$HERE/test_stopgap_atomics.cpp
 build test_lockline "$HERE/test_stopgap_lockline.cpp" -pthread
 build test_lockline_asan -g -fsanitize=address,undefined -fno-sanitize-recover=all "$HERE/test_stopgap_lockline.cpp" -pthread
 build test_lockline_tsan -g -O1 -fsanitize=thread "$HERE/test_stopgap_lockline.cpp" -pthread
+build test_ranges "$HERE/test_stopgap_ranges.cpp"
+SAN=(-g -fsanitize=address,undefined -fno-sanitize-recover=all)
+build test_ranges_asan "${SAN[@]}" "$HERE/test_stopgap_ranges.cpp"
+build test_ranges_leak "${SAN[@]}" -DPK_STOPGAP_PLANT_RANGES_LEAK "$HERE/test_stopgap_ranges.cpp"
+RANGE_PLANTS=(PK_SG_PLANT_RANGES_CUT=hand.201_instances PK_SG_PLANT_RANGES_NO_LIMIT=limit.over_it
+              PK_STOPGAP_PLANT_RANGES_UNCHECKED=lifted.missing_read_refused
+              PK_STOPGAP_PLANT_RANGES_UNJOINED=overlap.past_a_nested_range
+              PK_STOPGAP_PLANT_RANGES_COPY_WRAPS=wrap.copy_refused)
+for plant in "${RANGE_PLANTS[@]}"; do build "ranges_${plant%%=*}" "-D${plant%%=*}" "$HERE/test_stopgap_ranges.cpp"; done
 DEV=("$NATIVE"/devjobs/pk_jrec.cpp "$NATIVE"/devjobs/pk_gate.cpp "$NATIVE"/devjobs/pk_capture.cpp)
 build test_dec -DPK_SG_TEST_DECREMENTER "$HERE/test_stopgap_dec.cpp" "${DEV[@]}"
 build test_dec_player "$HERE/test_stopgap_dec.cpp" "${DEV[@]}"
@@ -68,12 +80,21 @@ for plant in UNLOCKED PER_WORD NO_COMPARE; do
     if "$BUILD/test_lockline_plant_$plant" > "$BUILD/lockline-$plant.log" 2>&1; then fail "lockline: planted $plant not detected"
     else pass "lockline: planted $plant detected: $(grep -m3 '^FAIL' "$BUILD/lockline-$plant.log" | cut -d' ' -f2 | tr '\n' ' ')"; fi
 done
+if "$BUILD/test_ranges" > "$BUILD/ranges.log"; then pass "ranges: $(tail -1 "$BUILD/ranges.log")"; else grep FAIL "$BUILD/ranges.log"; fail "ranges"; fi
+for plant in "${RANGE_PLANTS[@]}"; do
+    name="${plant%%=*}" want="${plant#*=}"
+    "$BUILD/ranges_$name" > "$BUILD/ranges-$name.log" 2>&1
+    if grep -qF "FAIL $want " "$BUILD/ranges-$name.log"; then pass "ranges: planted $name detected: $(grep '^FAIL' "$BUILD/ranges-$name.log" | cut -d' ' -f2 | tr '\n' ' ')"
+    else tail -3 "$BUILD/ranges-$name.log"; fail "ranges: planted $name not detected by $want"; fi
+done
+"$BUILD/test_ranges_leak" > "$BUILD/ranges-leak.log" 2>&1
+if grep -q 'detected memory leaks' "$BUILD/ranges-leak.log"; then pass "ranges: planted leak detected"; else tail -3 "$BUILD/ranges-leak.log"; fail "ranges: planted leak not detected"; fi
 if "$BUILD/test_dec" > "$BUILD/dec.log"; then pass "decrementer: $(tail -1 "$BUILD/dec.log")"; else grep FAIL "$BUILD/dec.log"; fail "decrementer"; fi
 if "$BUILD/test_dec_player" > "$BUILD/dec-player.log"; then pass "decrementer: $(tail -1 "$BUILD/dec-player.log")"; else grep FAIL "$BUILD/dec-player.log"; fail "decrementer player build"; fi
 if "$BUILD/test_dec_prof" > "$BUILD/dec-prof.log"; then pass "decrementer, profiling on: $(tail -1 "$BUILD/dec-prof.log")"; else grep -E 'FAIL|profiler:' "$BUILD/dec-prof.log"; fail "decrementer, profiling on"; fi
 if "$BUILD/test_dec_player_prof" > "$BUILD/dec-player-prof.log"; then pass "decrementer, profiling on: $(tail -1 "$BUILD/dec-player-prof.log")"; else grep -E 'FAIL|profiler:' "$BUILD/dec-player-prof.log"; fail "decrementer player build, profiling on"; fi
 if "$BUILD/test_dec_plant" > "$BUILD/dec-plant.log"; then fail "decrementer: planted check not detected"; else pass "decrementer: planted check detected: $(tail -1 "$BUILD/dec-plant.log")"; fi
-for san in test_dec_asan test_stopgap_asan test_atomics_asan test_atomics_tsan test_lockline_asan test_lockline_tsan; do
+for san in test_dec_asan test_stopgap_asan test_ranges_asan test_atomics_asan test_atomics_tsan test_lockline_asan test_lockline_tsan; do
     if "$BUILD/$san" > "$BUILD/$san.log" 2>&1; then pass "$san: $(tail -1 "$BUILD/$san.log")"; else tail -30 "$BUILD/$san.log"; fail "$san"; fi
 done
 

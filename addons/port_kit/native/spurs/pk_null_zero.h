@@ -36,7 +36,7 @@ typedef struct pk_null_zero_desc {
 } pk_null_zero_desc;
 
 /* Run one call: ranges, checks, zeros, completion. PK_JOB_EINVAL for a missing callback, a refused parameter block,
- * too many ranges or a range without PK_SG_WRITE (nothing is written then); PK_JOB_EIO when a put fails;
+ * more than PK_SG_RANGES_LIMIT ranges or a range without PK_SG_WRITE (nothing is written then); PK_JOB_EIO when a put fails;
  * otherwise complete_fn's status. */
 int pk_nz_run(const pk_null_zero_desc* nz, const pk_job_args* args, const pk_job_io* io);
 

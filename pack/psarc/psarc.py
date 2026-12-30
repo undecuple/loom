@@ -23,6 +23,7 @@ Origin: written for Loom (MIT); the reading approach follows rc-godot tooling/to
 (5832fca) and the synthetic builder its synthetic.py, both rewritten with bounds checks and streaming.
 """
 import argparse
+import array
 import contextlib
 import fnmatch
 import hashlib
@@ -126,9 +127,11 @@ class Archive:
         if len(toc) + len(raw_sizes) != self.toc_length - HEADER.size:
             raise PsarcError(f"{self.path}: truncated table of contents")
         self.width = block_width(self.block_size)
-        self.blocks = [int.from_bytes(raw_sizes[k:k + self.width], "big")
-                       for k in range(0, len(raw_sizes) - self.width + 1, self.width)]
-        ends = [0, *itertools.accumulate(size or self.block_size for size in self.blocks)]  # entries may share blocks
+        self.blocks = array.array("I", (int.from_bytes(raw_sizes[k:k + self.width], "big")
+                                        for k in range(0, len(raw_sizes) - self.width + 1, self.width)))
+        del raw_sizes
+        ends = array.array("Q", [0])  # where each block's data ends, counted from the first: entries may share blocks
+        ends.extend(itertools.accumulate(size or self.block_size for size in self.blocks))
         for i, entry in enumerate(self.entries):
             needed = -(-entry.size // self.block_size)
             if entry.first_block + needed > len(self.blocks):

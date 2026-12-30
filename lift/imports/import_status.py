@@ -4,6 +4,7 @@ against the port's handler rows: native, reviewed-stub or missing, plus the firs
 
     import_status.py --registry local/imports/registry.json (--imports local/imports/elf.json | --elf EBOOT.ELF)
                      [--syscalls local/imports/syscalls.json] [--fatal RUN/fatal.txt] [--json OUT] [--quiet]
+                     [--promises lift/imports/promises.json [--promises MINE.json] [--reviewed reviewed.txt]]
 
 Inputs:
   --imports   "loom.elf-imports/1" from elf_imports.py (or --elf to read the executable directly);
@@ -12,7 +13,14 @@ Inputs:
               (a fixed answer that was reviewed, with a note saying why it is right);
   --syscalls  optional "loom.syscalls-used/1", {"syscalls": [numbers]}: the syscall numbers the lifted code makes;
   --fatal     optional: a boot run's fatal report file. Its first line naming import-unresolved or
-              syscall-unimplemented is shown, and the import or syscall it names is marked in the table.
+              syscall-unimplemented is shown, and the import or syscall it names is marked in the table;
+  --promises  optional, repeatable: "loom.import-promises/1", functions that promise a callback, an event queue message
+              or a later result; for one NID the later file's row counts. A fixed answer for one can leave the game
+              waiting for good, so an imported function on the list whose row is a reviewed stub fails, unless
+              --reviewed explains it. A native row on the list is printed as LOOK AT and counted: no table can tell
+              whether the handler keeps the promise;
+  --reviewed  one row per such stub, "#" for comments: 0x22222222 answers 0x80410703: the caller gives up on any error
+              VALUE is a number, 0x or decimal. A row that no stub needs any more fails.
 
 The fatal line is read by its typed fields only, because the same line also carries addresses (registers, return
 addresses) that look like NIDs:
@@ -29,7 +37,8 @@ any run.
 
 Fails (exit 1, "IMPORTS FAIL") when an imported function or a used syscall has no row, when the executable has
 variable imports (the port cannot bind them), or when the registry gives an NID or syscall twice or a status other
-than native and reviewed-stub. Bad input files exit 2.
+than native and reviewed-stub; with --promises, on a stub without its --reviewed row, or a row nothing needs. Bad
+input files exit 2.
 """
 import argparse
 import json
@@ -42,6 +51,9 @@ sys.path.insert(0, HERE)
 import elf_imports  # noqa: E402
 
 STATUSES = ("native", "reviewed-stub")
+PROMISES = os.path.join(HERE, "promises.json")     # Loom's own list; a port may add another
+ARTICLE = {"callback": "a callback", "event queue": "an event queue message", "later result": "a later result"}
+REVIEWED_ROW = re.compile(r"0x([0-9A-Fa-f]{1,8})\s+(answers\s+(?:0x[0-9A-Fa-f]{1,8}|-?[0-9]+):\s+(?=.*\w)\S.*)")
 FATAL_KINDS = ("import-unresolved", "syscall-unimplemented")
 
 
@@ -92,6 +104,92 @@ def load_registry(path, problems):
             continue
         syscalls[number] = row
     return data.get("title"), imports, syscalls
+
+
+def load_promises(paths):
+    """{NID: row} from every list: the functions whose callers may wait for more than the return value. A later list's
+    row replaces an earlier one's, with a note, so a function Loom adds never breaks a port that already lists it."""
+    rows, came_from = {}, {}
+    for path in paths:
+        listed = load_json(path, "loom.import-promises/1").get("promises")
+        if not isinstance(listed, list) or not listed:
+            raise InputError(f"{path}: no rows under \"promises\"")
+        here = set()
+        for i, row in enumerate(listed):
+            where = f"{path} promise {i}"
+            if not isinstance(row, dict):
+                raise InputError(f"{where}: not an object")
+            nid = nid_of(row.get("nid"), where)
+            for field in ("name", "source"):
+                if not isinstance(row.get(field), str) or not row[field].strip():
+                    raise InputError(f"{where}: no {field}")
+            if row.get("promises") not in tuple(ARTICLE):     # a tuple: a list here is no crash
+                raise InputError(f"{where}: {row.get('promises')!r} is not {', '.join(ARTICLE)}")
+            if nid in here:
+                raise InputError(f"{where}: NID 0x{nid:08X} given twice")
+            if nid in rows and rows[nid] != row:
+                print(f"NOTE 0x{nid:08X}: {path} ({row['promises']}) replaces {came_from[nid]} "
+                      f"({rows[nid]['promises']})")
+            here.add(nid)
+            rows[nid], came_from[nid] = row, path
+    return rows
+
+
+def load_reviewed(path):
+    """{NID: "answers VALUE: reason"}: the stubs of promising functions that someone looked at."""
+    rows = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except (OSError, ValueError) as e:
+        raise InputError(f"{path}: {e}") from None
+    for number, line in enumerate(lines, 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = REVIEWED_ROW.fullmatch(line)
+        if not m:
+            raise InputError(f"{path}:{number}: a row is an NID (0x and up to 8 hex digits), then \"answers VALUE: "
+                             "reason\", VALUE a number")
+        nid = int(m.group(1), 16)
+        if nid in rows:
+            raise InputError(f"{path}:{number}: NID 0x{nid:08X} given twice")
+        rows[nid] = m.group(2)
+    return rows
+
+
+def check_promises(rows, promises, reviewed, problems):
+    """Mark each imported row that promises more than its return value, and report the stubs nobody explained."""
+    counts = {"promises_native": 0, "promises_reviewed": 0, "promises_unreviewed": 0}
+    status = {}
+    for r in rows:
+        nid = int(r["id"], 16)
+        status[nid] = r["status"]
+        promise = promises.get(nid)
+        if not promise:
+            continue
+        r["promises"], r["promise_source"] = promise["promises"], f"{promise['name']}, {promise['source']}"
+        if r["status"] == "native":
+            counts["promises_native"] += 1
+        elif r["status"] == "reviewed-stub" and nid in reviewed:
+            r["reviewed"] = reviewed[nid]
+            counts["promises_reviewed"] += 1
+        elif r["status"] == "reviewed-stub":
+            counts["promises_unreviewed"] += 1
+            problems.append(f"{r['module']} {r['id']} {r['name']}: a fixed answer, but it promises "
+                            f"{ARTICLE[promise['promises']]} ({r['promise_source']}); --reviewed needs a row that "
+                            "says why nothing waits for it")
+    for nid in sorted(reviewed):
+        if nid not in promises:
+            why = "no list says it promises anything"
+        elif nid not in status:
+            why = "the executable doesn't import it"
+        elif status[nid] != "reviewed-stub":
+            why = f"its row is {status[nid]} now"
+        else:
+            continue
+        problems.append(f"--reviewed 0x{nid:08X}: {why}; remove the row")
+    return counts
 
 
 # Typed fields of a fatal line, after its kind: the runtime's labelled field first, then the field right after the kind.
@@ -153,6 +251,10 @@ def build(args):
         used = load_json(args.syscalls, "loom.syscalls-used/1").get("syscalls", [])
         if not all(isinstance(n, int) and 0 <= n < 1024 for n in used):
             raise InputError(f"{args.syscalls}: syscall numbers must be 0..1023")
+    promises = load_promises(args.promises)
+    if args.reviewed is not None and not promises:
+        raise InputError("--reviewed needs --promises")
+    reviewed = load_reviewed(args.reviewed) if args.reviewed is not None else {}
     fatal = first_fatal(args.fatal) if args.fatal else None
     fatal_nids = set(fatal["nids"]) if fatal else set()
     fatal_syscalls = set(fatal["syscalls"]) if fatal else set()
@@ -163,9 +265,11 @@ def build(args):
         reg = registry.get(nid)
         status = reg["status"] if reg and reg.get("status") in STATUSES else ("missing" if not reg else "bad")
         rows.append({"what": "import", "module": imp.get("module"), "id": f"0x{nid:08X}",
-                     "name": reg.get("name") if reg else None, "status": status, "in_fatal": nid in fatal_nids})
+                     "name": reg.get("name") if reg else None, "status": status, "in_fatal": nid in fatal_nids,
+                     "promises": None, "promise_source": None, "reviewed": None})
         if status == "missing":
             problems.append(f"{imp.get('module')} 0x{nid:08X}: missing (no handler row)")
+    promised = check_promises(rows, promises, reviewed, problems) if promises else {}
     for mod in table.get("modules", []):
         if mod.get("num_var") or mod.get("num_tlsvar"):
             problems.append(f"{mod.get('name')}: {mod.get('num_var', 0)} variable and {mod.get('num_tlsvar', 0)} TLS "
@@ -191,6 +295,7 @@ def build(args):
         counts["syscalls"] = len(sc)
         for s in ("native", "reviewed-stub", "missing"):
             counts["syscall_" + s.replace("-", "_")] = sum(1 for r in sc if r["status"] == s)
+    counts.update(promised)
     counts["unused_rows"] = len(set(registry) - {int(r["id"], 16) for r in rows if r["what"] == "import"})
     counts["problems"] = len(problems)
     return {"schema": "loom.import-status/1", "title": title, "counts": counts, "rows": rows, "fatal": fatal,
@@ -205,6 +310,8 @@ def main(argv=None):
     src.add_argument("--elf")
     ap.add_argument("--syscalls")
     ap.add_argument("--fatal")
+    ap.add_argument("--promises", action="append", default=[], metavar="FILE")
+    ap.add_argument("--reviewed", metavar="FILE")
     ap.add_argument("--json")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args(argv)
@@ -217,6 +324,12 @@ def main(argv=None):
         for r in status["rows"]:
             mark = "  <- in the first fatal" if r["in_fatal"] else ""
             print(f"{r['what']:<7} {r['module'] or '':<16} {r['id']:<10} {r['status']:<13} {r['name'] or ''}{mark}")
+        for r in status["rows"]:
+            if r.get("promises") and r["status"] == "native":
+                print(f"LOOK AT {r['id']} {r['name']}: native, and it promises {ARTICLE[r['promises']]} "
+                      f"({r['promise_source']})")
+            elif r.get("reviewed"):
+                print(f"REVIEWED {r['id']} {r['name']} promises {ARTICLE[r['promises']]}, {r['reviewed']}")
     for p in status["problems"]:
         print(f"PROBLEM {p}")
     if status["fatal"]:

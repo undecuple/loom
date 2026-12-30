@@ -2,6 +2,7 @@ extends SceneTree
 ## Load one GLB through port_kit's viewer at a camera pose and write result.json (meshes, frustum candidates, geometry
 ## hash, camera) to $SCENE_CHECK_DIR; with SCENE_CHECK_RENDER=yes also frame.png, which must change when the meshes are
 ## hidden. scene_check.py starts it: godot --path PROJECT --script res://scene_probe.gd -- DIR/scene.glb --pose DIR/pose.json
+## [--plan DIR/plan.json] (an animated scene's plan from pack/gltf/anim_plan.py).
 ## Moved from rc-godot tests/scene_probe.gd (tooling 015750d) under MIT.
 
 func _initialize() -> void:
@@ -10,7 +11,8 @@ func _initialize() -> void:
 func run() -> void:
 	var args := OS.get_cmdline_user_args()
 	var folder := OS.get_environment("SCENE_CHECK_DIR")
-	if folder.is_empty() or Array(args)!=[folder+"/scene.glb","--pose",folder+"/pose.json"]:
+	var expected := [folder+"/scene.glb","--pose",folder+"/pose.json"]
+	if folder.is_empty() or (Array(args)!=expected and Array(args)!=expected+["--plan",folder+"/plan.json"]):
 		quit(2)
 		return
 	var viewer := preload("res://addons/port_kit/viewer/viewer.gd").new()

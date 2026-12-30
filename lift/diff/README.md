@@ -30,7 +30,7 @@ the port's ignored `local/` folder, like the lift itself.
 ## Test
 
 ```sh
-python3 -m unittest discover -s lift/diff   # 8 tests on synthetic lift outputs
+python3 -m unittest discover -s lift/diff   # 9 tests on synthetic lift outputs
 ```
 
 The tests cover:
@@ -41,4 +41,5 @@ The tests cover:
 - comment-only changes;
 - changes outside functions;
 - name prefixes and duplicate names;
+- a macro before a brace, matched fast;
 - bad input.

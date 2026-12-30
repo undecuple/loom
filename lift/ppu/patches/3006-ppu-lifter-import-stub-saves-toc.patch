@@ -1,0 +1,24 @@
+An import stub lifted with --hle-stubs keeps the stub's own store of r2 at r1 + 0x28, before the call by NID. The
+caller reloads its TOC from that slot after the call. Without the store the reload reads whatever the stack held, in
+every caller of a program with more than one TOC, and in a program with one TOC wherever the reload does not go
+through r1 (a function whose frame has a variable size reloads through r31), since only a reload through r1 is
+written as a constant.
+
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index 705afe2..e475dec 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -1368,8 +1368,13 @@ class PPULifter:
+         )
+ 
+         # Firmware-import stub: replace the whole body with an HLE dispatch.
++        # The stub's `std r2,0x28(r1)` stays: the caller reloads its TOC from
++        # there after the call. The TOCFIX constant hides a missing save only
++        # for a single-TOC module, and only for a reload through r1.
+         nid = self.hle_stub_nids.get(start)
+         if nid is not None:
++            func.body_lines.append(
++                "    vm_write64(ctx->gpr[1] + 0x28, ctx->gpr[2]);  /* std r2,0x28(r1) */")
+             func.body_lines.append(
+                 f"    ps3_hle_call(0x{nid:08X}u, ctx); return;  /* import stub */")
+             self.functions.append(func)

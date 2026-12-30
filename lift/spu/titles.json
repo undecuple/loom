@@ -2,5 +2,5 @@
  "schema": "loom.titles/1",
  "about": "One title byte per port, shared by every job key: key32 = tag << 24 | local id (24 bits), printed tt:llllll. Tag 0 is invalid. Never reuse or renumber a tag.",
  "titles": {"kz2": 1, "kz3": 2, "rc1": 16},
- "reserved": [{"from": 17, "to": 31, "for": "later Ratchet & Clank titles"}]
+ "reserved": [{"from": 3, "to": 3, "for": "a port in development"}, {"from": 17, "to": 31, "for": "later Ratchet & Clank titles"}]
 }

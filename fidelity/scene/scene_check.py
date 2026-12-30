@@ -3,6 +3,7 @@
 
     python3 fidelity/scene/scene_check.py --title TITLE.json [SCENE.glb REFERENCE.json] [--local FOLDER]
                                           [--render | --view] [--out FOLDER] [--godot GODOT]
+                                          [--anim-plan default|strict]
 
 TITLE.json names the port: {"id": ..., "profile": ..., "program_sha256": <the verified executable's SHA-256>}.
 REFERENCE.json records one matched reference view (see README.md): the title, profile and program it came from, the
@@ -34,7 +35,9 @@ import struct
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 sys.path.insert(0, str(REPO/"pack"/"store"))
+sys.path.insert(0, str(REPO/"pack"/"gltf"))
 from store import atomic, canonical, digest  # noqa: E402
+import anim_plan  # noqa: E402
 
 SIZE = (1280, 720)
 
@@ -90,11 +93,21 @@ def validate(ref, title, source):
     return [n/length for n in delta]
 
 
-def snapshot(folder, blob, pose):
+def animation(blob, godot="godot", mode="default"):
+    """The scene's animation plan (pack/gltf/anim_plan.py) for the version GODOT reports; ValueError when refused."""
+    return anim_plan.plan_for(blob, godot, mode)
+
+
+def snapshot(folder, blob, pose, plan=None):
+    """The viewer's arguments after --: the scene, its pose and, for an animated scene, its plan (written here)."""
     scene, camera = folder/"scene.glb", folder/"pose.json"
     scene.write_bytes(blob)
     camera.write_bytes(canonical(pose))
-    return ["--", str(scene), "--pose", str(camera)]
+    args = ["--", str(scene), "--pose", str(camera)]
+    if plan is not None and anim_plan.recorded(plan):
+        (folder/"plan.json").write_bytes(anim_plan.encode(plan))
+        args += ["--plan", str(folder/"plan.json")]
+    return args
 
 
 def project(folder, name):
@@ -108,18 +121,18 @@ def project(folder, name):
     return folder
 
 
-def view(blob, pose, name, godot="godot"):
+def view(blob, pose, name, godot="godot", plan=None):
     with tempfile.TemporaryDirectory() as tmp:
-        args = snapshot(Path(tmp), blob, pose)
+        args = snapshot(Path(tmp), blob, pose, plan)
         root = project(Path(tmp)/"project", name)
         result = subprocess.run([godot, "--path", str(root), "res://addons/port_kit/viewer/viewer.tscn", *args])
         require(result.returncode == 0, "viewer failed")
 
 
-def probe(blob, pose, render, name="scene-check", godot="godot"):
+def probe(blob, pose, render, name="scene-check", godot="godot", plan=None):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        args = snapshot(root, blob, pose)
+        args = snapshot(root, blob, pose, plan)
         folder = project(root/"project", name)
         env = dict(os.environ, HOME=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp,
                    XDG_CONFIG_HOME=tmp, SCENE_CHECK_DIR=tmp,
@@ -157,9 +170,10 @@ def pickup(local):
     raise ValueError("no local GLB matches scene_sha256")
 
 
-def compare(scene, reference, title, render=False, *, interactive=False, godot="godot"):
+def compare(scene, reference, title, render=False, *, interactive=False, godot="godot", mode="default"):
     blob = scene.read_bytes()
     check_glb(blob)
+    plan = animation(blob, godot, mode)
     ref = json.loads(reference.read_text())
     direction = validate(ref, title, digest(blob))
     for name in ("input", "save"):
@@ -168,8 +182,8 @@ def compare(scene, reference, title, render=False, *, interactive=False, godot="
         with path.open("rb") as f:
             require(hashlib.file_digest(f, "sha256").hexdigest() == ref[name+"_sha256"],
                     name+" digest mismatch")
-    first, frame = probe(blob, ref["camera"], render, title["id"], godot)
-    second, second_frame = probe(blob, ref["camera"], render, title["id"], godot)
+    first, frame = probe(blob, ref["camera"], render, title["id"], godot, plan)
+    second, second_frame = probe(blob, ref["camera"], render, title["id"], godot, plan)
     require(frame == second_frame, "different rendered frames")
     require(first == second, "different import receipts")
     require(first["project"] == title["id"], "project")
@@ -178,10 +192,14 @@ def compare(scene, reference, title, render=False, *, interactive=False, godot="
         actual = [first[field]] if field == "fov" else first[field]
         require(len(actual) == len(wanted) and all(abs(x-y) <= 1e-5 for x,y in zip(actual,wanted)), field)
     record = dict(title=title["id"], scene=digest(blob), reference=digest(canonical(ref)), observed=first)
+    if anim_plan.recorded(plan):
+        # Animated scenes only, so a static scene's receipt is unchanged; engine-default shows a scene loaded at the
+        # engine's own rate because the planner could not settle it.
+        record["animation"] = dict(policy=plan["policy"], bake_hz=plan["bake_hz"], engine=plan["engine"])
     if frame:
         record["frame"] = digest(frame)
     if interactive:
-        view(blob, ref["camera"], title["id"], godot)
+        view(blob, ref["camera"], title["id"], godot, plan)
     return canonical(record), frame
 
 
@@ -196,13 +214,16 @@ def main(argv=None):
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--render", action="store_true", help="also render a 1280x720 Forward+ frame (needs a display)")
     modes.add_argument("--view", action="store_true", help="open the viewer at the reference camera afterwards")
+    parser.add_argument("--anim-plan", choices=anim_plan.MODES, default="default",
+                        help="strict: refuse a scene whose animation the planner cannot settle")
     args = parser.parse_args(argv)
     try:
         title = load_title(args.title)
         if args.scene is None:
             args.scene, args.reference = pickup(args.local)
         require(args.reference is not None, "supply both scene and reference or neither")
-        data, frame = compare(args.scene, args.reference, title, args.render, interactive=args.view, godot=args.godot)
+        data, frame = compare(args.scene, args.reference, title, args.render, interactive=args.view, godot=args.godot,
+                              mode=args.anim_plan)
         out = args.out
         require(not out.is_symlink() and not out.parent.is_symlink(), "unsafe output")
         if frame:
@@ -211,7 +232,8 @@ def main(argv=None):
         print("Repeated scene import", digest(data))
         return 0
     except (ValueError, OSError, OverflowError, subprocess.TimeoutExpired) as exc:
-        print("Scene rejected: " + (str(exc) if type(exc) is ValueError else type(exc).__name__), file=sys.stderr)
+        shown = type(exc) in (ValueError, anim_plan.Unsupported)
+        print("Scene rejected: " + (str(exc) if shown else type(exc).__name__), file=sys.stderr)
         return 2
 
 

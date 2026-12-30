@@ -21,7 +21,9 @@
 #ifndef PK_GATE_H
 #define PK_GATE_H
 
+#include "../spurs/pk_job.h"
 #include "pk_jrec.h"
+#include "pk_memio.h"
 
 #include <string>
 #include <vector>
@@ -60,10 +62,43 @@ const std::vector<Adapter>& adapters();
 /* Compare a run with the record's references: "" when equal, else the first difference. */
 std::string compare(const Record& rec, const Actual& act);
 
+/* One call of a registered whole body ("job:<key>") over a record, set up apart from the call itself so a caller can
+ * time pk_jobs_run alone (the job bench, pk_bench.h):
+ *     JobCall c;
+ *     if (prepare_job_call(key, rec, c, err) == 0) {
+ *         const int st = pk_jobs_run(c.args.key, &c.args, c.mem.io());
+ *         finish_job_call(c, (uint32_t)st, act, err);
+ *     }
+ * The record must outlive the call; a JobCall is used once (its memory keeps the call's writes). */
+struct JobCall {
+    const pk_job_desc* desc = nullptr;
+    MemIo mem;
+    std::vector<uint8_t> scratch;
+    pk_job_consts consts{nullptr, 0};
+    pk_job_args args{};
+    JobCall() = default;
+    JobCall(const JobCall&) = delete;
+    JobCall& operator=(const JobCall&) = delete;
+};
+/* 0 when set up (in.mem readable, in.dec served, params, consts and scratch in args); non-zero with err set when the
+ * record has no in.params, the key has no registered body, or in.dec is malformed. */
+int prepare_job_call(uint32_t key, const Record& rec, JobCall& call, std::string& err);
+/* The outputs of a finished call in the record's vocabulary (out.status, out.events, out.mem); 0, or non-zero with
+ * err set when the body read outside the recorded memory or the decrementer differs. */
+int finish_job_call(const JobCall& call, uint32_t status, Actual& act, std::string& err);
+
+/* Shared with the job bench: the record files an argument names (a file as is; a folder's *.pkjr, sorted), and the
+ * identities a result carries ("sha256:<hex>" of a file, "" when unreadable; the record set's digest, which depends
+ * on the files' bytes only). */
+void collect_records(const std::string& arg, std::vector<std::string>& out);
+std::string sha256_file(const std::string& path);
+std::string sha256_records(const std::vector<std::string>& files);
+
 /* The devjobs command line:
  *   devjobs list
  *   devjobs manifest <file.json>     the registry as "loom.job-manifest/1" (pk_jobs_write_manifest)
  *   devjobs gate <unit> <file.pkjr | dir>... [--control flip|noop] [--quiet] [--result-dir DIR]
+ * (and `devjobs bench`, when the tool routes it to pk_bench.h's bench_main)
  * --result-dir also writes the run's result as DIR/<unit>[.<control>].json ("loom.gate-result/1"), for
  * lift/spu/job_status.py; a result that cannot be written fails the run.
  * Prints one "R <record> EXACT|DIFF|ERROR ..." line per record, then

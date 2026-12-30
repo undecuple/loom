@@ -7,7 +7,8 @@ Runs `cmake -G Ninja -S <this folder> -B BUILD_DIR ARGS`, then builds `<PORT_NAM
 lifted.cmake) and then the extension itself, which at that point is little more than the link. For each phase it
 reports the wall time, the peak memory of the whole process tree (the sum over every compiler and linker running at
 once) and the largest single process, sampled from /proc every 0.1 s. Linux only; standard library only.
-Exit status: the first failing phase's, or 0.
+A failing phase's log is also written to stderr (see report_failure), so a runner that keeps only the job log still
+shows why it failed. Exit status: the first failing phase's, or 0.
 """
 import argparse
 import json
@@ -67,6 +68,51 @@ def run_phase(name, cmd, log):
             "log": log}
 
 
+# The build server's runner keeps the first 1 MiB of a job's output and drops the rest without a mark, so the default
+# budget stays well below that.
+MATTER = re.compile(r"undefined (symbol|reference)|\berror\b[:\s]|\bld(\.lld)?: error|fatal error", re.I)
+
+
+def report_failure(phase, log, stream, budget=256 * 1024, tail=100):
+    """Write a failed phase's log to stream: every distinct line that matters (linker undefined symbols, compiler
+    errors) once with its count, in first-seen order, then the last `tail` lines, then a line saying how many lines
+    were left out. Output is held to `budget` bytes; whatever does not fit is counted in an explicit line, never
+    dropped silently."""
+    with open(log, errors="replace") as handle:
+        lines = handle.read().splitlines()
+    counts = {}
+    for line in lines:
+        if MATTER.search(line):
+            counts[line.strip()] = counts.get(line.strip(), 0) + 1
+    tail_lines = lines[-tail:] if tail > 0 else []
+    omitted = len(lines) - len(tail_lines)
+    out = [f"measure: {phase} failed, log follows ({len(lines)} lines, {len(counts)} distinct error lines)"]
+    used = len(out[0]) + 1
+    hidden = 0
+    for text, count in counts.items():
+        row = f"  x{count} {text}"
+        if used + len(row) + 1 > budget // 2 + budget // 4:
+            hidden += 1
+            continue
+        out.append(row)
+        used += len(row) + 1
+    if hidden:
+        out.append(f"measure: {hidden} distinct error lines omitted (output budget {budget} bytes), full log at {log}")
+    out.append(f"measure: last {len(tail_lines)} lines of the log:")
+    used += len(out[-1]) + 1
+    kept = []
+    for line in reversed(tail_lines):
+        if used + len(line) + 1 > budget:
+            break
+        kept.append(line)
+        used += len(line) + 1
+    kept.reverse()
+    omitted += len(tail_lines) - len(kept)
+    out.extend(kept)
+    out.append(f"measure: {omitted} lines omitted (error lines above are counted, not repeated), full log at {log}")
+    print("\n".join(out), file=stream)
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if "--" not in argv:
@@ -111,6 +157,7 @@ def main(argv=None):
             stream.write("\n")
     failed = [r for r in results if r["status"]]
     if failed:
+        report_failure(failed[0]["phase"], failed[0]["log"], sys.stderr)
         print(f"measure: {failed[0]['phase']} failed; see {failed[0]['log']}", file=sys.stderr)
         return failed[0]["status"]
     return 0

@@ -1,12 +1,14 @@
 extends SceneTree
-## Load one GLB through port_kit's viewer and print a one-line report of what is visible; exit 2 when nothing is.
+## Load one GLB through port_kit's viewer (with its animation plan when given: -- GLB --plan PLAN) and print a
+## one-line report of what is visible; exit 2 when nothing is.
 ## Moved from rc-godot games/rc1/check_import.gd (015750d) under MIT.
 
 func _initialize() -> void:
 	run.call_deferred()
 
 func run() -> void:
-	if OS.get_cmdline_user_args().size()!=1:
+	var args := OS.get_cmdline_user_args()
+	if args.size()!=1 and (args.size()!=3 or args[1]!="--plan"):
 		quit(2)
 		return
 	var viewer := preload("res://addons/port_kit/viewer/viewer.gd").new()

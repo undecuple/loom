@@ -2,6 +2,8 @@
  * Loom. */
 #include "pk_null_zero.h"
 
+#include "pk_sg_ranges.hpp"
+
 namespace {
 
 constexpr uint32_t kChunk = 4096;
@@ -20,18 +22,14 @@ int pk_nz_run(const pk_null_zero_desc* nz, const pk_job_args* args, const pk_job
                     nz && nz->outputs_fn ? "completion" : "outputs");
         return PK_JOB_EINVAL;
     }
-    pk_sg_range ranges[PK_SG_MAX_RANGES + 1];
-    int n = nz->outputs_fn(args, ranges, PK_SG_MAX_RANGES + 1);
-    if (n < 0) {
-        pk_job_logf(io, "null-zero %s (key %02x:%06x): the outputs callback refused the parameter block", name, tt,
-                    local);
+    pk_sg_range_list list;
+    char why[160];
+    if (!list.ask(nz->outputs_fn, args, PK_SG_MAX_RANGES + 1, why, sizeof why)) {
+        pk_job_logf(io, "null-zero %s (key %02x:%06x): the outputs callback %s", name, tt, local, why);
         return PK_JOB_EINVAL;
     }
-    if ((size_t)n > PK_SG_MAX_RANGES) {
-        pk_job_logf(io, "null-zero %s (key %02x:%06x): more than %u output ranges", name, tt, local,
-                    (unsigned)PK_SG_MAX_RANGES);
-        return PK_JOB_EINVAL;
-    }
+    const pk_sg_range* ranges = list.data;
+    const int n = (int)list.n;
     for (int i = 0; i < n; i++) {
         if (!(ranges[i].rights & PK_SG_WRITE)) {
             pk_job_logf(io, "null-zero %s (key %02x:%06x): output range %d at 0x%llx size %llu has no WRITE right",

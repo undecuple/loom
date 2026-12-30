@@ -476,11 +476,12 @@ class RealLift(unittest.TestCase):
         shutil.rmtree(self.dir)
         sys.modules.pop("ppu_disasm", None)
 
-    def lift_and_gate(self, funcs, name):
+    def lift_and_gate(self, funcs, name, options=(), env=()):
         out = os.path.join(self.dir, name)
         r = subprocess.run([sys.executable, "-I", "-B", os.path.join(lift_coverage.CARRIED_TOOLS, "ppu_lifter.py"),
                             os.path.join(self.dir, "synth.bin"), "--raw", "--base", hex(synth_ppc.BASE), "--jobs",
-                            "1", "--functions", funcs, "-o", out], capture_output=True, text=True, timeout=300)
+                            "1", "--functions", funcs, "-o", out, *options], capture_output=True, text=True,
+                           timeout=300, env={**os.environ, **dict(env)})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         out_json = out + ".json"
         buf = io.StringIO()
@@ -496,6 +497,38 @@ class RealLift(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("LIFT-COVERAGE OK", out)
         self.assertEqual((c["gap"], c["executable words"]), (0, len(self.code) // 4), out)
+
+    def test_every_function_header_the_lifter_writes_is_counted(self):
+        """An option that changes the header of a function changes no count: the code is the same."""
+        funcs = os.path.join(self.dir, "synth.functions.json")
+        with open(funcs) as f:
+            loop = next(e["start"] for e in json.load(f) if e["name"] == "loop_count")      # the one with labels
+        table = os.path.join(self.dir, "overrides.txt")
+        with open(table, "w") as f:
+            f.write(loop[2:] + "\n")
+        rc, out, plain = self.lift_and_gate(funcs, "plain")
+        self.assertEqual((rc, plain["lifted functions"], plain["labels"] > 1), (0, 8, True), out)
+        for name, options, env in (("weak", ("--weak",), ()), ("prefix", ("--symbol-prefix", "demo_"), ()),
+                                   ("restrict", (), (("KZ3_PPU_CTX_RESTRICT", "1"),)),
+                                   ("override", ("--overrides", table), ()), ("longjmp", ("--longjmp", loop), ())):
+            with self.subTest(option=name):
+                rc, out, c = self.lift_and_gate(funcs, name, options, env)
+                self.assertEqual(rc, 0, out)
+                self.assertEqual({k: v for k, v in c.items() if v != plain[k]}, {}, out)
+
+    def test_a_lift_without_a_known_header_is_refused(self):
+        """Bodies in a form this tool doesn't read must not count as a clean lift of nothing."""
+        out = os.path.join(self.dir, "other")
+        write_lift(out, [(synth_ppc.BASE, "f")], {})
+        with open(os.path.join(out, "ppu_recomp_000.cpp"), "w") as f:
+            f.write("int64_t func_00010000(ppu_context* ctx) {\n    return 0;\n}\n")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), redirect_stdout(io.StringIO()):
+            rc = lift_coverage.main(["--elf", self.elf, "--functions", os.path.join(self.dir, "synth.functions.json"),
+                                     "--recomp-dir", out, "--code-end", hex(synth_ppc.BASE + len(self.code)), "--toc",
+                                     "0x00090000"])
+        self.assertEqual(rc, 2, err.getvalue())
+        self.assertIn("no lifted function", err.getvalue())
 
     def test_a_function_missing_from_the_list_fails_it(self):
         with open(os.path.join(self.dir, "synth.functions.json")) as f:

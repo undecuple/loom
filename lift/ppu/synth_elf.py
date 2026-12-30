@@ -6,18 +6,44 @@ import struct
 PF_X, PF_W, PF_R = 1, 2, 4
 
 
-def make_elf(path, segments):
-    """segments: [(vaddr, bytes, flags)] -> a minimal ELF64 big-endian file with one PT_LOAD per segment."""
+def make_elf(path, segments, prx_param=None):
+    """segments: [(vaddr, bytes, flags)] -> a minimal ELF64 big-endian file with one PT_LOAD per segment. prx_param:
+    the address of an import header inside a segment (import_data's), given a 0x60000002 program header."""
     ehsize, phentsize = 64, 56
-    off = ehsize + phentsize * len(segments)
-    ph, blobs = b"", b""
+    count = len(segments) + (prx_param is not None)
+    off = ehsize + phentsize * count
+    ph, blobs, prx_at = b"", b"", 0
     for vaddr, data, flags in segments:
+        if prx_param is not None and vaddr <= prx_param < vaddr + len(data):
+            prx_at = off + len(blobs) + prx_param - vaddr
         ph += struct.pack(">IIQQQQQQ", 1, flags, off + len(blobs), vaddr, vaddr, len(data), len(data), 0x10000)
         blobs += data
+    if prx_param is not None:
+        if not prx_at:
+            raise ValueError(f"the import header at 0x{prx_param:X} lies outside every segment")
+        ph += struct.pack(">IIQQQQQQ", 0x60000002, PF_R, prx_at, prx_param, prx_param, 0x20, 0x20, 4)
     ident = b"\x7fELF" + bytes([2, 2, 1, 0x66]) + bytes(8)
-    eh = ident + struct.pack(">HHIQQQIHHHHHH", 2, 21, 1, 0, ehsize, 0, 0, ehsize, phentsize, len(segments), 0, 0, 0)
+    eh = ident + struct.pack(">HHIQQQIHHHHHH", 2, 21, 1, 0, ehsize, 0, 0, ehsize, phentsize, count, 0, 0, 0)
     with open(path, "wb") as f:
         f.write(eh + ph + blobs)
+
+
+def import_data(vaddr, libraries):
+    """The bytes of an import table loaded at vaddr, its header first: libraries is [(name, [(nid, stub address)])].
+    Each library entry is 0x2C bytes and points at its name, its NID table and its stub table."""
+    entries_at = vaddr + 0x20
+    tail_at = entries_at + 0x2C * len(libraries)
+    entries, tail = b"", b""
+    for name, funcs in libraries:
+        nids_at = tail_at + len(tail)
+        tail += words(*(nid for nid, _ in funcs))
+        stubs_at = tail_at + len(tail)
+        tail += words(*(stub for _, stub in funcs))
+        name_at = tail_at + len(tail)
+        tail += name.encode() + bytes(4 - len(name) % 4)
+        entries += struct.pack(">BBHHHHHIIIII", 0x2C, 0, 1, 9, len(funcs), 0, 0, 0, name_at, nids_at, stubs_at,
+                               0) + bytes(0x2C - 32)
+    return words(0x20, 0x1B434CEC, 1, 0, 0, 0, entries_at, tail_at) + entries + tail
 
 
 def words(*ws):

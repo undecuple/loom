@@ -70,7 +70,13 @@ finding's row names its change (the commit, or `*(PR #N)*` while the pull reques
 addressed sits under `### Not yet addressed`. The check fails when the two disagree: an ID in only one file, no
 changelog row naming the finding's change, a finding on the wrong side of "Not yet addressed", a merged row whose
 change is a pull request (or an open one's a commit), a fixed row without a test or a control, a missing field or a
-path not in the tree. The last line is `CHANGES OK` or `CHANGES FAIL`.
+path not in the tree. It also fails, naming the line numbers, when a release heading (`## Unreleased` or `## <version>`)
+appears twice, as two merged pull requests that each add `## Unreleased` leave it, or when `## Unreleased` is not the
+first release heading: merge such sections into one. Headings are read as CommonMark reads them: `##` after up to three
+spaces, then one or more spaces or tabs (so `##<tab>Unreleased` counts), and nothing inside a code fence of three or
+more backticks or tildes, which only a run of the same character at least as long closes. A name in brackets is the
+same heading as the bare name: `## [Unreleased]` is `## Unreleased`, and `## [0.2.0] - date` is `## 0.2.0`. The last
+line is `CHANGES OK` or `CHANGES FAIL`.
 
 When a pull request in the index merges, replace its `*(PR #N)*` mark with the commit in the changelog, and set the
 row's status to merged and its change to the commit in `docs/changes.json`.

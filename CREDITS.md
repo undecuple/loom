@@ -76,6 +76,15 @@ included in this repository.
   (`lift/ppu/patches/1111-ppu-raw-stores-spu-coherent.patch`). Notice: `lift/ppu/NOTICE`.
 - **Ported files:** none
 
+## PSL1GHT
+
+- **URL:** https://github.com/ps3dev/PSL1GHT
+- **Licence:** MIT, "Copyright (c) 2011 PSL1GHT Development Team"
+- **Used:** function names, their NIDs and the fact that a function takes a callback, a handler or an event queue, or
+  finishes later, from its public headers and export tables at commit `ac6fce128c0e84ce1acf9f599159ad4ff8deb14b`
+  (`lift/imports/promises.json`, each row naming its file and line). No code was taken.
+- **Ported files:** none
+
 ## RPCS3
 
 - **URL:** https://github.com/RPCS3/rpcs3

@@ -38,6 +38,11 @@ split: `lift/`, `translate/`, `localbuild/`, `ci/guards/` and `addons/port_kit/n
 | `addons/port_kit/native/spurs/`, `spu_rt/`, `devjobs/` | kz3-godot `port_kit/native` (1d0f082) | the job ABI, registry and gate harness; `pk_spu_float.h` carries ps3recomp's credit |
 | `lift/spu/spu_carve.py` | written here, from the KZ3 and RC1 ports' notes on how their SPU images are found | one layout file per title; fails closed |
 | `addons/port_kit/native/spurs/pk_stopgap.*` | written here, to kz3-godot's interface decision 13 and rc-godot's RC1 route B plan (section 7.2) | |
+| `addons/port_kit/native/devjobs/pk_bench.*` | written here, from the idea of a frozen recomp port's per-call job bench; none of its code | bars became the port's, baselines a named earlier run |
+| `addons/port_kit/native/hle/` | written here, to the shape of the ports' import tables and guest-access and flip interfaces | the NID dispatch table, the service ABI, module needs, the guest access service (`port.guest`) and the display interface (`gcm.display`, no provider); the services themselves move later |
+| `lift/ppu/` | kz3-godot `lifter/` and `shared/lift/pin_series.py` with its test (88aee95) | the same eight files byte for byte; patches cut to their lifter hunks; patch 1173's machine name replaced; `pinned.py` and `synth_ppc.py` written here |
+| `lift/spu/ps3recomp/`, `files.txt`, `series.txt`, `patches/` | the frozen KZ3 port's patched ps3recomp tree and patch folder (the SPU lifter files named by kz3-godot m1/spu-lift-step, 971d23e) | the ten files byte for byte as the frozen port's current tree (pin plus every patch touching them: 36, two more than kz3-godot's list named); patches cut to those files; patch 1180's description and two upstream comments (Loom patch 9000) spell out "policy module"; `pinned.py`, `exec_spu_lift.py` and the test written here |
+| `lift/ppu/lift_coverage.py`, `synth_elf.py` | kz3-godot `shared/lift/lift_coverage.py` and `tests/synth.py` with its test (88aee95) | the table is also read from the last chunk; `--json` and the `--baseline` count gate added; the carried lifter is the default decoder |
 
 A Blender scene combiner from the same move went to Spindle (`spindle/core/combine.py`), Loom's GPL sibling.
 
@@ -48,6 +53,3 @@ A Blender scene combiner from the same move went to Spindle (`spindle/core/combi
   preferences, lettering and startup, skinning), once their hardcoded paths and resource keys are settings.
 - **From kz3-godot:** the converter core to `pack/`, the RPCS3 comparison to `fidelity/`, and more of `native/`.
 - **From rc-godot and rc-blender:** generic Blender parts go to Spindle; title readers stay with their ports.
-| `lift/ppu/` | kz3-godot `lifter/` and `shared/lift/pin_series.py` with its test (88aee95) | the same eight files byte for byte; patches cut to their lifter hunks; patch 1173's machine name replaced; `pinned.py` and `synth_ppc.py` written here |
-| `lift/spu/ps3recomp/`, `files.txt`, `series.txt`, `patches/` | the frozen KZ3 port's patched ps3recomp tree and patch folder (the SPU lifter files named by kz3-godot m1/spu-lift-step, 971d23e) | the ten files byte for byte as the frozen port's current tree (pin plus every patch touching them: 36, two more than kz3-godot's list named); patches cut to those files; patch 1180's description and two upstream comments (Loom patch 9000) spell out "policy module"; `pinned.py`, `exec_spu_lift.py` and the test written here |
-| `lift/ppu/lift_coverage.py`, `synth_elf.py` | kz3-godot `shared/lift/lift_coverage.py` and `tests/synth.py` with its test (88aee95) | the table is also read from the last chunk; `--json` and the `--baseline` count gate added; the carried lifter is the default decoder |

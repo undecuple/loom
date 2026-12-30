@@ -71,8 +71,10 @@
  *
  * Allow-list: the descriptor's static ranges, intersected with the ranges its optional callback derives from the
  * parameter block (both present: every pairwise overlap, rights ANDed; one present: that one; neither: nothing is
- * allowed). A copy must lie wholly inside one range with the right it needs. With PK_STOPGAP_TRACE=1 in the
- * environment, the effective list is logged once per job key. */
+ * allowed). Every byte of a copy must be allowed with each right it needs, read and write looked up on their own:
+ * ranges that overlap or touch count as one.
+ * The list may be as long as PK_SG_RANGES_LIMIT; it is sorted once per call and searched by halves. With
+ * PK_STOPGAP_TRACE=1 in the environment, the effective list is logged once per job key. */
 #ifndef PK_STOPGAP_H
 #define PK_STOPGAP_H
 
@@ -88,7 +90,8 @@ extern "C" {
 
 #define PK_SG_READ 0x1u
 #define PK_SG_WRITE 0x2u
-#define PK_SG_MAX_RANGES 32u
+#define PK_SG_MAX_RANGES 32u       /* the room a range callback's first call offers, not a limit on the list */
+#define PK_SG_RANGES_LIMIT 65536u  /* the longest list: a job cannot name more places than its LS has words */
 #define PK_SG_MAX_DMA 16384u /* one MFC command or list element moves at most 16 KiB */
 #define PK_SG_TAGS_COMPLETE 0xFFFFFFFFu
 
@@ -125,8 +128,10 @@ typedef struct pk_sg_range {
     uint32_t rights; /* PK_SG_READ | PK_SG_WRITE */
 } pk_sg_range;
 
-/* Writes up to `max` ranges derived from the job's arguments into `out`; returns how many, or -1 when the
- * parameter block is unusable (the job then fails with PK_JOB_EINVAL). */
+/* Writes up to `max` ranges derived from the job's arguments into `out`; returns how many the job has, or -1 when the
+ * parameter block is unusable (the job then fails with PK_JOB_EINVAL). A callback with more than `max` ranges writes
+ * the first `max`, returns the full number, and is called once more with room for all of them; that answer must not be
+ * larger. A callback that returns -1 for a list over `max` is still refused, as before. */
 typedef int (*pk_sg_ranges_fn)(const pk_job_args* args, pk_sg_range* out, size_t max);
 
 typedef struct pk_sg_desc {
@@ -138,14 +143,19 @@ typedef struct pk_sg_desc {
     pk_sg_ranges_fn ranges_fn; /* per-call allow-list, may be NULL */
 } pk_sg_desc;
 
+/* Guest addresses [ea, end) a call may read, or may write. */
+typedef struct pk_sg_span {
+    uint64_t ea, end;
+} pk_sg_span;
+
 typedef struct pk_stopgap {
     const pk_sg_desc* desc;
     const pk_job_args* args;
     const pk_job_io* io;
     uint8_t* ls;
     uint32_t ls_size;
-    pk_sg_range ranges[PK_SG_MAX_RANGES];
-    size_t nranges;
+    pk_sg_span* spans; /* owned (pk_sg_release): the readable spans, then the writable ones; each part sorted, joined */
+    size_t nread, nwrite;
     uint32_t lsa, eah, eal, size; /* the next command's operands (MFC_TagID is accepted and dropped) */
     int status;                   /* PK_JOB_OK until a fatal report */
     char report[224];
@@ -164,12 +174,15 @@ typedef struct pk_stopgap {
 } pk_stopgap;
 
 /* Set up `sg` for one call: LS buffer, effective allow-list, parameter block copied to desc->params_lsa.
- * Returns PK_JOB_OK, or PK_JOB_EINVAL (params do not fit LS, the ranges callback refused). */
+ * Returns PK_JOB_OK, or PK_JOB_EINVAL (params do not fit LS, the ranges callback refused, too many ranges).
+ * pk_sg_run and pk_sg_run_lifted do all of this; whoever calls pk_sg_begin directly calls pk_sg_release at the end. */
 int pk_sg_begin(pk_stopgap* sg, const pk_sg_desc* desc, const pk_job_args* args, const pk_job_io* io, uint8_t* ls,
                 uint32_t ls_size);
 /* The final status: PK_JOB_OK, or the code of the first fatal report (whose text went to io->log). A print exchange
  * left unfinished is reported here. */
 int pk_sg_end(pk_stopgap* sg);
+/* Free the call's allow-list; nothing is allowed afterwards. After pk_sg_end or a failed pk_sg_begin; twice is fine. */
+void pk_sg_release(pk_stopgap* sg);
 
 /* Hand-wrapped bodies. Each returns 0, or non-zero after a fatal report. */
 int pk_sg_get(pk_stopgap* sg, uint32_t lsa, uint64_t ea, uint32_t size);

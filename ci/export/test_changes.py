@@ -78,6 +78,74 @@ class Changes(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertEqual(out.strip(), "CHANGES OK 3 findings in CHANGELOG.md and docs/changes.json")
 
+    def test_unreleased_first_passes(self):
+        self.log = LOG.replace("## 0.2.0", "## Unreleased\n\n- something new\n\n## 0.2.0", 1)
+        rc, out = self.run_check()
+        self.assertEqual(rc, 0, out)
+
+    def test_duplicate_unreleased_heading_fails(self):
+        self.log = LOG.replace("## 0.2.0", "## Unreleased\n\n- a\n\n## Unreleased\n\n- b\n\n## 0.2.0", 1)
+        self.assertFails('release heading "## Unreleased" appears twice (lines 3 and 7)')
+
+    def test_duplicate_version_heading_fails(self):
+        self.log = LOG + "\n## 0.2.0 - 2026-12-20\n\n- again\n"
+        rc, out = self.run_check()
+        self.assertEqual(rc, 1, out)
+        self.assertRegex(out.splitlines()[-1], r'^CHANGES FAIL CHANGELOG.md: release heading "## 0.2.0" appears '
+                                               r"twice \(lines 3 and \d+\)")
+
+    def test_unreleased_below_a_version_fails(self):
+        self.log = LOG.replace("## 0.1.0", "## Unreleased\n\n- late\n\n## 0.1.0", 1)
+        rc, out = self.run_check()
+        self.assertEqual(rc, 1, out)
+        self.assertRegex(out.splitlines()[-1], r'^CHANGES FAIL CHANGELOG.md: "## Unreleased" \(line \d+\) is not '
+                                               r'the first release heading \("## 0.2.0" at line 3 comes first\)')
+
+    def test_headings_in_code_blocks_are_not_release_headings(self):
+        self.log = LOG.replace("## 0.1.0", "```\n## 0.2.0\n```\n\n## 0.1.0", 1)
+        rc, out = self.run_check()
+        self.assertEqual(rc, 0, out)
+
+    def test_tilde_and_longer_fences_hide_headings(self):
+        # CommonMark fences: three or more backticks or tildes, closed only by the same character at least as long.
+        for name, block in (("tilde", "~~~\n## 0.2.0\n~~~"),
+                            ("a shorter run does not close", "````\n```\n## 0.2.0\n````"),
+                            ("the other character does not close", "~~~\n```\n## 0.2.0\n~~~"),
+                            ("indented and with an info string", "   ~~~~ text\n## 0.2.0\n   ~~~~~  ")):
+            with self.subTest(name):
+                self.log = LOG.replace("## 0.1.0", block + "\n\n## 0.1.0", 1)
+                rc, out = self.run_check()
+                self.assertEqual(rc, 0, out)
+        # Control: after a closed fence, a repeated heading still fails.
+        self.log = LOG.replace("## 0.1.0", "~~~~\n~~~\n~~~~\n\n## 0.2.0\n\n## 0.1.0", 1)
+        self.assertFails('release heading "## 0.2.0" appears twice (lines 3 and 23)')
+
+    def test_bracketed_names_are_the_same_heading(self):
+        # "## [Unreleased]" (Keep a Changelog's form) is "## Unreleased"; "## [0.2.0] - date" is "## 0.2.0".
+        self.log = LOG.replace("## 0.2.0", "## [Unreleased]\n\n- a\n\n## Unreleased\n\n- b\n\n## 0.2.0", 1)
+        self.assertFails('release heading "## Unreleased" appears twice (lines 3 and 7)')
+        self.log = LOG.replace("## 0.1.0", "## [Unreleased]\n\n- late\n\n## 0.1.0", 1)
+        self.assertFails('"## Unreleased" (line 19) is not the first release heading')
+        self.log = LOG + "\n## [0.2.0](https://example.invalid/0.2.0) - 2026-12-20\n"
+        self.assertFails('release heading "## 0.2.0" appears twice (lines 3 and 21)')
+
+    def test_tabs_spaces_and_indentation_around_hashes(self):
+        # A heading is up to three spaces, "##", then one or more spaces or tabs (as CommonMark reads it).
+        for sep in ("\t", "   ", " \t"):
+            with self.subTest(repr(sep)):
+                self.log = LOG.replace("## 0.2.0", f"## Unreleased\n\n- a\n\n##{sep}Unreleased\n\n- b\n\n## 0.2.0", 1)
+                self.assertFails('release heading "## Unreleased" appears twice (lines 3 and 7)')
+        self.log = LOG.replace("## 0.1.0", "   ## 0.2.0\n\n## 0.1.0", 1)
+        self.assertFails('release heading "## 0.2.0" appears twice (lines 3 and 19)')
+        # Not headings: four spaces (an indented code block), no space after the hashes, or three hashes.
+        self.log = LOG.replace("## 0.1.0", "    ## 0.2.0\n\n##0.2.0\n\n### 0.2.0\n\n## 0.1.0", 1)
+        rc, out = self.run_check()
+        self.assertEqual(rc, 0, out)
+
+    def test_repository_release_headings_are_unique(self):
+        with open(os.path.join(changes.ROOT, "CHANGELOG.md"), encoding="utf-8") as f:
+            self.assertEqual(changes.heading_problems(f.read()), [])
+
     def test_id_only_in_the_changelog_fails(self):
         self.log = self.log.replace("three", "three, see also `rev-1234567/F4`")
         self.assertFails("rev-1234567/F4: in CHANGELOG.md, not in docs/changes.json")

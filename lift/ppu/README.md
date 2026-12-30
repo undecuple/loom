@@ -5,8 +5,8 @@ writes them out as C++ that the port compiles into its GDExtension. It only tran
 runs guest code.
 
 It is [ps3recomp](https://github.com/sp00nznet/ps3recomp) (MIT) v0.19.0, commit
-`ae92407bb1d899e3d32143e360fe6e6d4d8fa1b5`, cut to the eight files the lift needs, with a series of 16 patches. The
-carried tree is byte for byte the one kz3-godot builds (its `lifter/` at 88aee95).
+`ae92407bb1d899e3d32143e360fe6e6d4d8fa1b5`, cut to the eight files the lift needs, with a series of 20 patches. The
+first 16 give, byte for byte, the tree kz3-godot built (its `lifter/` at 88aee95); 3006 to 3009 were written in Loom.
 
 | Path | What it is |
 |---|---|
@@ -16,11 +16,18 @@ carried tree is byte for byte the one kz3-godot builds (its `lifter/` at 88aee95
 | `PINNED.txt`, `pinned.py` | The pin record: the commit and the SHA-256 of every patch and carried file. `pinned.py` checks it with no network and no checkout; `--write` rewrites it; `--print-pin` prints the [lifter pin id](#the-lifter-pin-id) |
 | `pin_series.py` | Rebuilds the carried tree from a ps3recomp checkout and the series, and compares it (`--compare`); `--probe` tries more patches on top |
 | `exec_string_ops.py` | The flake's `lifter` check: lifts lswi/stswi cases, builds them with clang and a small harness, runs them and compares every register and stored byte with a PowerISA model |
+| `exec_single_moves.py` | Also in the `lifter` check: `--keep-nan-bits`. Every lfs and stfs form, straight, through fmr, fneg, fabs and into arithmetic, on numbers, denormals, infinities and both kinds of NaN, built with -O0 and -O2, run and compared with a model of the rules in IBM's PowerPC Book I; the C conversions planted back must be found; a file of functions changes only those, and without the option nothing changes |
 | `override_check.py` | The stale-override check: pins each typed override (and each setjmp/longjmp row) to the hash of the function it replaces and of its lifted body, and fails when a dump or lifter change alters either; refuses a row whose `ppu-pin=` is not the current lifter pin id |
 | `lift_coverage.py` | The lift report and count gate: every direct-branch target sorted into a class (data, lifted, needs a fixup, unreachable), unhandled-instruction markers, counts as JSON, and a per-title baseline of maximum and minimum counts |
+| `dropped_calls.py` | The dropped-call check: every branch the lifter left out of the lifted C, and every import without a dispatch, by NID; fails on any that is not explained |
 | `crash_map.py` | Maps a crash's native frames in the port library to the guest function they were lifted from (`func_XXXXXXXX` in the symbol table); with line tables (`PORT_LINE_TABLES=ON`) and the lift folder, also to the guest block (the `loc_` label above the line, exact) and the instruction in it (approximate). Reads glibc backtraces, `LIB+0xOFF` or bare offsets; `--json` writes `loom.crash-map/1` |
 | `hot_funcs.py` | Ranks a profiler's samples (`perf script`, or collapsed stacks) by guest function: self and inclusive share, per frame with `--frames`, milliseconds with `--hz`; `diff` compares two runs and fails with `--max-rise` when a function's share rose by more than that many points |
 | `native_map.py` | The library's symbols (llvm-nm) and which are lifted functions, shared by the two above |
+| `test_import_stub.py` | Lifts, builds and runs made-up programs with one and with two TOCs whose functions call an import (`--hle-stubs`), and checks that each still has its own TOC after the call |
+| `test_keep_nan_bits_guard.py` | `--keep-nan-bits`: the header it writes stops a `-ffast-math` build, which could fold the NaN test away; a plain build of the same lift compiles |
+| `test_dropped_trap.py` | `--trap-dropped`: lifts, builds and runs a made-up program with one dropped `bl`, `b` and `bc` each, and checks that each reached one calls the handler once with its site and target, that a `bc` not taken calls nothing, that the markers and every other line are the same as without the option, and that without it the lift names no handler; a lifter with one kind's trap planted out must be caught. Without a C++ compiler, each test still checks the lift's text and is skipped where it would build |
+| `test_site_hooks.py` | `--site-hooks`: lifts, builds and runs made-up programs with a hook before an instruction and in place of a range, computed data in registers, a handler's memory writes read by the lifted code, a site that is a loop's branch target, CR, CTR, LR and XER set by a handler, and a site in two bodies; each refusal (a branch, call, return, system call or trap in a range, a branch target inside it, a range past the end of its body, a body that begins inside it, an entry placed in no body, overlaps) and each pin (bytes, lifter); `--jobs 2` equals `--jobs 1`; `lift_coverage.py` and `lift_diff.py` read the output; eleven planted faults must each be caught by the test named in the file. Without a C++ compiler the text checks still run |
+| `test_lifter_jobs.py` | Lifts one made-up program with each option, and with `--overrides`, `--setjmp`, `--longjmp`, `--insn-patches`, `--site-hooks`, `--names`, `--weak` and `--symbol-prefix`, at `--jobs 1` and `--jobs 2` (the worker processes), and checks that every output file is the same; a lifter whose workers lose `--trap-dropped` must be caught. With every option off, the lift must equal, byte for byte, that of the lifter with 3007 to 3009 taken back out (`git apply -R`), and with 3006 out too, differ only by its line in each import stub |
 | `synth_ppc.py`, `synth_elf.py` | A synthetic PPC64 program (hand-encoded, no game code), and a minimal big-endian ELF64 writer with fake lift output, for the tests |
 | `NOTICE` | The credits for outside work in the series, with the MIT notice |
 
@@ -50,9 +57,9 @@ holds addresses and counts, never paths.
     python3 lift/ppu/pin_series.py --toolkit PS3RECOMP_CHECKOUT --commit ae92407bb1d899e3d32143e360fe6e6d4d8fa1b5 \
         --files lift/ppu/files.txt --series lift/ppu/series.txt --dir loom=lift/ppu/patches --compare lift/ppu/ps3recomp
 
-The last one needs a ps3recomp checkout and prints `PIN-SERIES OK 16 patches` with every file `same`. The flake's
-`lifter` check (`python3 lift/ppu/exec_string_ops.py`, clang++ or `$CXX`) runs lifted code, which the unit tests
-don't.
+The last one needs a ps3recomp checkout and prints `PIN-SERIES OK 20 patches` with every file `same`. The flake's
+`lifter` check (`python3 lift/ppu/exec_string_ops.py` and `exec_single_moves.py`, clang++ or `$CXX`) runs lifted code,
+which the unit tests don't.
 
 ## The lifter pin id
 
@@ -92,7 +99,8 @@ only (schema `loom.lift-baseline/1`):
      "max": {"gap fixup:direct": 0, "mid cross:missing": 0, "markers code": 0},
      "min": {"lifted functions": 60000}}
 
-A lifter change or a new function list that leaves more targets without code, or lifts fewer functions, fails with
+A lift in which the tool finds no function at all is an error (exit 2), never a clean result. A lifter change or a
+new function list that leaves more targets without code, or lifts fewer functions, fails with
 `LIFT-COVERAGE FAIL`. A count better than its bound is reported so the bound can be tightened. `--audit-log
 lift_audit.log` also compares the decoded-word, GAP and MID-FUNC totals with the lifter's audit; a total that
 differs or that the log lacks (an empty or cut-off log) fails. Every failure, of a bound or of the audit, is
@@ -125,6 +133,48 @@ How the move was checked (2026-12-20): `pin_series.py --compare` against kz3-god
 `same`. Then this lifter and kz3-godot's each lifted `synth_ppc.py` (8 functions) and kz3-godot's own L1 synthetic
 guest (17 functions); `lift_diff.py --expect-same` and `diff -r` found each pair of outputs identical.
 
+## The dropped-call check
+
+After a lift, beside the count gate:
+
+    python3 lift/ppu/dropped_calls.py --elf EBOOT.elf --recomp-dir LIFT_DIR --allow TITLE-dropped.txt
+
+The lifter turns an import stub into a dispatch by NID only when its `--hle-stubs` list names the stub. When the list
+lacks one, the lifter says nothing and does one of two things:
+- **outside the code window** (`--code-end`, or the end of the function list) it drops the branch and leaves only a
+  comment, `/* bl -> non-code 0x... */`. The game goes on as if the call had returned, with r3 as it was. A tail call
+  (`b`) and a conditional branch (`bc`) are dropped the same way;
+- **inside the window** it lifts the stub's own code, an indirect call through a table that nobody fills.
+
+`dropped_calls.py` fails on both and names the import by library and NID, with the functions that lost the call. The
+fix is to pass the full list, which `ppu_loader.py` writes as `NAME.imports.json`.
+
+**What it reads.** The lifted C, not the executable's code: the C records exactly what the lifter dropped, so the
+check repeats none of the lifter's rules for its code window and can't disagree with them. The executable gives only
+its import table: which targets are imports, with their names. The lifted C then shows which of those have a dispatch.
+A marker that says `-> non-code` in a form the check doesn't know is an error, and the tests run the carried lifter,
+so a lifter that words it another way fails there first.
+
+**The allow list.** The lifter also drops branches that were never code (a data word read as a branch). Each such
+target needs a row in the port's `--allow` file, with the reason:
+
+    # a comment line
+    0x00030000 a data word read as a branch
+
+A row can't allow an import, and a row that nothing drops any more fails, so the list never covers a later gap.
+
+**The result.** One line per gap, then the verdict with the counts. `dropped` counts branches in the lifted C, where a
+block that the lifter wrote twice counts twice:
+
+    GAP 0x00010078 import libdemo NID 0x22222222: no dispatch; dropped bl 2 in func_00010000
+    DROPPED-CALLS FAIL imports=4 dispatched=3 dropped=3 bl=3 b=0 bc=0 allowed=1 gaps=1
+
+Exit 0, 1 on a gap or a bad row, 2 when an input proves nothing: a file that can't be read, no import table (as in a
+library module), an import table that can't be read in full, no lifted function, or a marker in a form the check
+doesn't know or outside every function. The output holds addresses and NIDs from the player's executable, so it stays
+in an ignored local folder. The tests lift a synthetic program with the carried lifter and leave imports out of its
+list.
+
 ## The stale-override check
 
 A typed override is a row of the lifter's `--overrides` table: the port's host body takes over `func_<addr>`, and the
@@ -149,8 +199,8 @@ a row, and a row with no lifted body. After reviewing the override against the c
 comment, so a lifter change is caught even before a relift measures it:
 
     # require-pinned
-    0001A2B0  # ppu-pin=0c6400d3c3bf the frame limiter
-    setjmp 0001C000 status=8  # ppu-pin=0c6400d3c3bf
+    0001A2B0  # ppu-pin=273fbfcbcc0a the frame limiter
+    setjmp 0001C000 status=8  # ppu-pin=273fbfcbcc0a
 
 `check` refuses (one line each, exit 1) a row whose pin is not the current id of `--loom-pinned` (default this
 folder's `PINNED.txt`): "was reviewed against lifter pin X (older), the lifter is now Y: compare the lifts (lift/diff),
@@ -161,14 +211,17 @@ error. A row with no pin is a `warning:` line, and an error when the table has a
 
 ## Changing the lifter
 
-A change is a new patch at the end of `series.txt`, cut to the carried files, never an edit to `ps3recomp/` alone.
-Then rebuild `ps3recomp/` with `pin_series.py --out`, run `pinned.py --write`, and show the change's effect on each
-title's lift with `lift_diff.py`. Moving to a newer ps3recomp release means a new pin and a rebased series, with
-`--probe` saying which patches upstream already took.
+A change is a new patch at the end of `series.txt`, cut to the carried files, never an edit to `ps3recomp/` alone. Then
+build the tree into an empty folder with `pin_series.py --out FOLDER` (it refuses one that isn't empty), copy the
+changed files over `ps3recomp/`, run `pinned.py --write`, and check with `pin_series.py --compare lift/ppu/ps3recomp`.
+Show the change's effect on each title's lift with `lift_diff.py`. Moving to a newer ps3recomp release means a new pin
+and a rebased series, with `--probe` saying which patches upstream already took.
+[`lift/upstream/check.py`](../upstream) checks a candidate commit first, offline and read-only: both base pins, the
+listed paths, and each whole series replayed on it.
 
 ## Origin audit
 
-Classes: **a** upstream ps3recomp, unchanged; **b** written in the KZ3 port (its frozen recomp port), with its own
+Classes: **a** upstream ps3recomp, unchanged; **b** written in the KZ3 port (its frozen recomp port) or in Loom, with its own
 tests; **c** written after outside MIT work, credited in `NOTICE` and [CREDITS.md](../../CREDITS.md). Two
 independent reads agree (kz3-godot's audit of its build kit, and a keyword read of the carried hunks for this move):
 nothing GPL-derived, SDK-derived or proprietary.
@@ -193,8 +246,95 @@ nothing GPL-derived, SDK-derived or proprietary.
 | 2245 wide vr stores | 8 | b | The `#else` arm of each macro is upstream's emitted text moved into a macro (a); the SSE arm is the KZ3 port's |
 | 3004 jump-table hints | 1 | b | From the KZ3 port's analysis of one dispatcher |
 | 3005 overrides header | 4 | b | Upstream took the stable chunks (its PR 254); the separate `ppu_overrides.h` remains |
+| 3006 import stub saves the TOC | 1 | b | Written in Loom. The store every firmware import stub makes itself; `test_import_stub.py` runs it |
+| 3007 keep NaN bits, an option | 7 | b | Written from IBM's PowerPC User Instruction Set Architecture, Book I, version 2.01, sections 4.6.2 to 4.6.4 |
+| 3008 trap dropped branches, an option | 13 | b | Written in Loom; `test_dropped_trap.py` and `test_lifter_jobs.py` run it |
+| 3009 site hooks, an option | 17 | b | Written in Loom; `test_site_hooks.py` and `test_lifter_jobs.py` run it |
 
-68 hunks in all: 7 of class c in four patches, the rest b.
+89 hunks in all: 7 of class c in four patches, the rest b.
+
+## Words that are no floats: `--keep-nan-bits`
+
+A title may copy a word with `lfs` and `stfs` that is no float, such as a colour. The console keeps every bit. The C
+conversions the two are lifted to make a signaling NaN's pattern quiet (0xFFA0C8BF becomes 0xFFE0C8BF), unless the
+compiler folds the pair away, so two builds of one lift can differ. `--keep-nan-bits all` writes the console's rule at
+every load and store of a single, and `--keep-nan-bits FILE` in the functions FILE names (entry addresses as the lift
+names them, one a line; one that is no lifted function stops the lift). It is off by default, because it changes the text
+of every function it applies to, and a port reviews its overrides against that text. Its cost has not been measured on a
+whole title; it is limited to the functions the option applies to (every function with `all`). A store matters
+only if its value came from an `lfs` with no arithmetic between. The header the option writes stops a build with
+`-ffast-math`, which lets the compiler fold the NaN test away.
+
+## Dropped branches that trap: `--trap-dropped`
+
+The lifter drops a branch whose target is outside the code window (`--code-end`) and is no import stub: a `bl` becomes
+a comment and the program goes on as if the call had returned, a `b` becomes a return, and a taken `bc` a return. In a
+real lift such a branch is data read as code, or code that never runs; `/* bl -> non-code 0x... */` and its `b` and `bc`
+forms mark each one. With `--trap-dropped`, each also calls the port's
+
+    extern "C" void ps3_dropped_branch(ppu_context* ctx, uint32_t site, uint32_t target, const char* kind);
+
+when it is reached (`site` and `target` are guest addresses, `kind` is `"bl"`, `"b"` or `"bc"`; a `bc` calls it only
+when taken). The port's handler should stop with a report that names the site; if it returns, the lifted code does what
+it does without the option. The option keeps each line's shape (a statement, `return ...;`, `if (...) return;`) and its
+marker, so the lifter's own scans of the lifted text, and a list of dropped branches made from the markers, read the lift
+the same either way. It is off by default: then the lift is the same as without the patch, and the header declares no
+handler. A port that turns it on keeps the reason for each dropped branch in its allow list as before; the trap is what
+happens if that reason turns out to be wrong.
+
+## Native calls inside a lifted function: `--site-hooks`
+
+`--overrides` replaces a whole function and `--insn-patches` switches one instruction for another at run time; neither
+can call native code at an address in the middle of a function. A port that replaces a library's command writers by
+typed functions meets large functions that also write command words inline: a few constant words and some computed
+data stored through a pointer in the context, then the pointer bumped. `--site-hooks FILE` calls a native function
+there, without rewriting the function:
+
+    {"schema": "loom.site-hooks/1",
+     "hooks": [{"addr": "0x00123450", "handler": "port_hook_a", "mode": "before",
+                "code": "<SHA-256 of the 4 bytes at addr>", "ppu_pin": "<lifter pin id>"},
+               {"addr": "0x00123460", "end": "0x00123470", "handler": "port_hook_b", "mode": "instead",
+                "code": "<SHA-256 of the input's bytes of [addr, end)>", "ppu_pin": "<lifter pin id>"}]}
+
+- `before` calls `void handler(ppu_context* ctx)` before the instruction at `addr` and goes on with it. `instead` calls
+  it in place of the straight-line instructions `[addr, end)` and goes on at `end`. The handler reads and writes the
+  registers (`gpr`, `fpr`, `cr`, `xer`, `ctr`, `lr`) and guest memory; the lifted code keeps all of them in the context,
+  so the context is current at the call and read again after it. An `instead` handler does what the range's
+  instructions did, including their effect on CR, XER, CTR and LR. The line also drains a pending trampoline, as a call
+  does. The port defines the handler (`extern "C"`); each chunk that uses it declares it.
+- **Pins.** `code` is the SHA-256 of the input's bytes in the range, `ppu_pin` the lifter pin id (`pinned.py
+  --print-pin`) the hook was reviewed against, read from `--site-hooks-pinned PINNED.txt` (default: the `PINNED.txt` two
+  folders above the lifter, in this tree). A different executable or any change to a carried file refuses the lift,
+  naming the entry. The file of a real title holds hashes of its code: keep it in the title's private folder, never in
+  Loom. The lifter reads the pins itself, so no second record is needed; a port may check the same pins earlier.
+- **Every entry is placed.** A hook goes into every lifted body that holds its address: a function and each tail entry
+  into it (a branch from another function to a mid-function address) get the call, so no path skips it. The lift prints
+  one line per entry, `0x00123450 before port_hook_a: 2 bodies`, and stops, naming the entries, when one is placed in no
+  body (an address no function covers, an import stub, a body the lifter cut short). It counts the bodies that are
+  written: a duplicate body the lifter drops does not count, and a body of a function left to `--overrides` is counted
+  separately, because the host's function replaces it.
+- **Refused, naming the entry:** a range that holds a branch, call, return, system call or trap; a branch target
+  inside it (a label of the body, or a body that begins there because another function branches or calls into it);
+  a range that runs past the end of its body (a function end, or a tail the lifter capped); two entries at one address
+  or one inside the range of another; a `--insn-patches` patch inside a range; a handler named like a lifted function.
+  A branch to the first instruction or to `end` is fine. A computed branch (`bctr`) that lands inside a range cannot be
+  seen: ranges are for straight-line code, and a port checks the site against the code.
+- **CR fusion** (the lifter leaves out the CR write of a compare it folds into the next branch) is off in a body that holds
+  a hook, since a handler may read any CR field; what that costs at run time is not measured. Every other body is the same.
+  So a compare folded in another body (the caller, or the piece of the function that jumps here) can leave an old value in
+  its CR field: a handler reads only CR fields the body it is in has set.
+- **Saved registers** (the lifter turns the reload of a saved r14 to r31 into a copy taken at the function's entry) stay real
+  loads in a body that holds a hook, since a handler may set any of them and an `instead` range hides its own instructions.
+- `before` pins only the 4 bytes at `addr`: a change around the site is not seen, so a port that needs more pins the function.
+- An unknown key, an empty or missing file and `--site-hooks-pinned` alone are refused. A build that caches lifts must list
+  the hooks file among its inputs, or an edited file does not cause a new lift.
+- Off by default: without the option the lift is the same, byte for byte. With more than one job each worker process gets
+  the hooks. `lift_coverage.py` and `lift_diff.py` read the output as before (`test_site_hooks.py` runs both).
+
+`test_site_hooks.py` lifts, builds and runs made-up programs: both modes, values computed in registers, memory written by
+a handler and read by the lifted code, a site that is a loop's branch target, CR, CTR, LR and XER set by a handler, a
+register set by a handler and spilled, a tail call a handler leaves pending, a site in two bodies; each refusal and each pin; `--jobs 2` against `--jobs 1`; and the planted faults it must catch (the
+`PLANTS` table in the file names the test for each).
 
 ## Not carried
 
@@ -207,6 +347,9 @@ nothing GPL-derived, SDK-derived or proprietary.
 
 - On MinGW x64 only, `ppu_setjmp.h` includes `../platform/host_jmp_win64.h`, which is not carried. Linux and
   clang-cl builds don't take that branch.
+- `stfs` of a double that is a number but has more precision or range than a single is rounded by the C conversion. Book I
+  4.6.3 cuts the bits off instead, and leaves the result undefined below the single denormals. Compilers round with
+  `frsp` or single arithmetic first, where both agree.
 - Some comments inside the hunks point at files and switches of the KZ3 port (`tools/smoke/...`, `tools/spu/...`)
   that are not here. They are history. Each patch's description (the text above its first hunk) is a neutral summary
   of what it changes and why; its origin and credit are in the table above and in `NOTICE`.

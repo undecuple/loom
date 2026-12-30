@@ -74,7 +74,7 @@ Spindle uses the same rules.
 ## Tests
 
 ```sh
-python3 -m unittest discover -s ci/guards     # 55 tests: 28 scrub, 18 credits, 9 paths/links/fixture_revision; synthetic trees only
+python3 -m unittest discover -s ci/guards     # synthetic trees only
 ```
 
 **Negative controls:** each test plants one fault and requires exit 1 with the right rule on the right file:
@@ -120,6 +120,63 @@ This repository's own allow file is `ci/guards/paths.allow` (Loom's generated ar
 
 Every relative link in the Markdown files (git's, or the files given) must point at a file or folder inside the
 tree. Web links, mail links and anchor-only links are not followed. Fenced and inline code are skipped.
+
+## endcodes.py checks the exit status of shell tests
+
+A test can fail while its script reports success. For example, `run_tests | tail` normally returns the status
+of `tail`. Run the test as the last command, enable `set -o pipefail` before filtering its output, or save its
+status immediately and return it with `exit "$rc"` after cleanup.
+
+```sh
+python3 -I ci/guards/endcodes.py --root . --allow ci/guards/endcodes.allow
+python3 -I ci/guards/endcodes.py DIR extra/smoke.sh
+python3 -I ci/guards/endcodes.py --root DIR --result-file results.txt
+```
+
+The guard reads scripts without running them. It walks the root, skips `.git` and checks `run.sh`, `*test*.sh`,
+`suites*.sh` and `check*.sh`. Additional files are relative to the root or absolute paths inside it.
+Each finding names the script and line. The last line says `CHECK PASS` (exit 0) or `CHECK FAIL` (exit 1).
+Bad arguments, unreadable input and malformed exceptions give exit 2.
+
+It flags a final `echo`, `printf`, `true` or `exit 0` after a test, a test followed by `|| true` or `|| :`,
+and pipelines into `tail`, `head`, `tee` or `grep` without `pipefail`. It also checks for literal `exit 0` in an
+`EXIT` trap. With `set -e` it looks for a final test inside an `if` without a failure handler and for a discarded
+subshell result. A final `(run_tests)` returns its own status and is fine.
+
+The guard also flags `wait`, `kill -0`, `ps -p` and `tail --pid=` watching `$!` from a background
+`setsid` or `nohup` launch, directly or through a simple assignment like `pid=$!`. That process can
+finish before the work it launched. Use a completion signal from the test itself when it can detach.
+
+For tests that write a result file, write `END` on its own line after the complete report. Pass
+`--result-file FILE` once per report, using paths relative to the current directory or absolute paths.
+The guard requires the last nonblank line to be `END`. A missing, unreadable, empty or cut report gives
+`INCOMPLETE` and fails the check, even if the part that arrived lists no errors. This marker establishes
+completion only. The test still needs to report its own exit status.
+
+This is a source check. It treats ordinary commands as possible tests, excluding common setup, shell syntax
+and reporting commands. It follows simple quotes, comments, command separators, continuations, simple here
+documents and literal `set` options in source order. It cannot follow every branch, prove what a handler does,
+track arbitrary variable values, inspect sourced files or resolve function calls. Nested substitutions, multiline quotes,
+complex redirections and generated shell commands can hide a problem or cause a false alarm.
+
+Use `--allow FILE` for deliberate exceptions. Give the exact root-relative path, the full source line
+as text and a reason. The guard trims whitespace at both ends of the line before comparing it. Internal
+spaces, quotes and comments count. Adding unrelated lines above the exception leaves it in place.
+
+If the same text appears more than once, `occurrence` selects one copy, counting from 1 at the top of
+the file. It defaults to 1. Count every matching source line, even one with no finding. For example,
+use `"occurrence": 2` to allow the second copy. A missing script, changed line or missing occurrence
+leaves a stale entry that fails the check on its own. Include any extra scripts named in the allow file
+on the command line so the guard can check their entries.
+
+```json
+{
+  "schema": "loom.endcodes-allow/1",
+  "entries": [
+    {"path": "test/run.sh", "line": "echo done", "reason": "A nonzero failure count exits 1 before this message."}
+  ]
+}
+```
 
 ## fixture_revision.py: fixtures keyed by the source tree
 

@@ -1,0 +1,152 @@
+--trap-dropped: a branch the lifter drops (a bl, a b, or a taken bc to a target outside the code window) calls the
+port's ps3_dropped_branch(ctx, site, target, kind) when it is reached, before what the lifted code does without the
+option. Such a branch is data read as code, or code that never runs; the markers in the lifted text say where they are,
+and with the option one that is reached after all stops with a report instead of going on quietly. Off by default,
+and then the lift is the same as without the patch. Each trapped line keeps its shape (a statement, `return ...;`,
+`if (...) return;`) and its comment marker, so the lifter's own scans of the lifted text and a list of dropped branches
+read the lift as they do without the option. The header gains the handler's declaration only with the option.
+With more than one job, each worker process gets the option too.
+
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index 9f51a82..d65708c 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -441,6 +441,19 @@ if _CTX_RESTRICT:
+ #endif
+ """
+ 
++# --trap-dropped: what the header gains.
++TRAP_DROPPED_PREAMBLE = """\
++/* --trap-dropped: a branch to a target outside the code window was dropped
++ * (data read as code, or code that never runs). The port's handler is called
++ * when one is reached anyway: site and target are guest addresses, kind is
++ * "bl", "b" or "bc". It should stop with a report; if it returns, the lifted
++ * code does what it does without the option. */
++#ifdef __cplusplus
++extern "C"
++#endif
++void ps3_dropped_branch(ppu_context* ctx, uint32_t site, uint32_t target, const char* kind);
++"""
++
+ # --keep-nan-bits: what the header gains when a function is named there.
+ KEEP_NAN_BITS_PREAMBLE = """\
+ /* lfs and stfs (Book I 4.6.2, 4.6.3): zero, infinity and NaN are copied bit by
+@@ -1344,6 +1357,8 @@ class PPULifter:
+         self.overrides: set[int] = set()
+         # --keep-nan-bits: entry addresses whose lfs and stfs keep every bit of a NaN; None for all, empty for none.
+         self.keep_nan_bits_at: set[int] | None = set()
++        # --trap-dropped: a dropped branch (target outside the code window) calls ps3_dropped_branch when reached.
++        self.trap_dropped = False
+         # KZ3 patch 1116 (--setjmp / --longjmp, or `setjmp ADDR [status=OFF]` / `longjmp ADDR` rows in the
+         # --overrides file): guest setjmp/longjmp entry points. Every `bl` to a setjmp address takes a host
+         # frame (PPU_SJ_CALL, runtime/ppu/ppu_setjmp.h); a longjmp is emitted as <name>__ljbody plus a wrapper
+@@ -2444,6 +2459,9 @@ class PPULifter:
+                 elif self._outside_code(tgt):
+                     # Target is outside the executable window -> data misread as
+                     # a branch. Don't seed a bogus func_X; just leave the fragment.
++                    trap = self._trap_dropped(insn, tgt, "b")
++                    if trap:
++                        return f"return {trap}; /* b -> non-code 0x{tgt:08X} */"
+                     return f"return; /* b -> non-code 0x{tgt:08X} */"
+                 else:
+                     # Use trampoline for cross-fragment branches to avoid
+@@ -2469,6 +2487,9 @@ class PPULifter:
+             try:
+                 tgt = int(target, 16)
+                 if self._outside_code(tgt):
++                    trap = self._trap_dropped(insn, tgt, "bl")
++                    if trap:
++                        return f"{trap}; /* bl -> non-code 0x{tgt:08X} */"
+                     return f"/* bl -> non-code 0x{tgt:08X} */;"
+                 func.calls.append(tgt)
+                 self.call_targets.add(tgt)
+@@ -2542,6 +2563,9 @@ class PPULifter:
+                 elif self._outside_code(tgt):
+                     # Conditional branch to non-code: data misread as code.
+                     cond = self._branch_condition(mn, ops, insn.raw)
++                    trap = self._trap_dropped(insn, tgt, "bc")
++                    if trap:
++                        return f"if (({cond}) && ({trap}, 1)) return; /* bc -> non-code 0x{tgt:08X} */"
+                     return f"if ({cond}) return; /* bc -> non-code 0x{tgt:08X} */"
+                 else:
+                     cond = self._branch_condition(mn, ops, insn.raw)
+@@ -4311,6 +4335,8 @@ class PPULifter:
+         lines = [preamble]
+         if self.keep_nan_bits_at is None or self.keep_nan_bits_at:
+             lines.append(KEEP_NAN_BITS_PREAMBLE)
++        if self.trap_dropped:
++            lines.append(TRAP_DROPPED_PREAMBLE)
+         # Forward declarations. The --overrides announcements live in their
+         # own header (emit_overrides_header): every chunk includes this one,
+         # so a line here for one overridden function would change the
+@@ -4480,6 +4506,14 @@ class PPULifter:
+                              f"0x{best[a].end_addr:08X} end\n")
+         return out
+ 
++    def _trap_dropped(self, insn: Instruction, tgt: int, kind: str) -> str:
++        """--trap-dropped: the call a dropped branch makes when reached, or "" without the option. The callers keep
++        each line's shape (a plain statement, `return ...;`, `if (...) return;`), so the lifter's own scans of the
++        lifted text read it as they do without the option."""
++        if not self.trap_dropped:
++            return ""
++        return f'ps3_dropped_branch(ctx, 0x{insn.addr:08X}u, 0x{tgt:08X}u, "{kind}")'
++
+     def _outside_code(self, tgt: int) -> bool:
+         """True if tgt is outside the executable window AND not an import stub.
+ 
+@@ -5293,7 +5327,7 @@ _WORKER_STATE: dict = {}
+ 
+ def _worker_init(segs, big_endian, name_map, prefix, hle_stub_nids=None,
+                  function_entries=None, code_lo=0, code_hi=None, jump_tables=None,
+-                 toc_base=0, insn_patches=None, setjmp_marks=None):
++                 toc_base=0, insn_patches=None, setjmp_marks=None, trap_dropped=False):
+     _WORKER_STATE["segs"] = segs
+     _WORKER_STATE["be"] = big_endian
+     _WORKER_STATE["names"] = name_map
+@@ -5310,6 +5344,7 @@ def _worker_init(segs, big_endian, name_map, prefix, hle_stub_nids=None,
+     _WORKER_STATE["jump_tables"] = jump_tables or {}
+     _WORKER_STATE["insn_patches"] = insn_patches or {}
+     _WORKER_STATE["setjmp_marks"] = setjmp_marks or {}   # KZ3 patch 1116: the bl sites need them
++    _WORKER_STATE["trap_dropped"] = trap_dropped         # --trap-dropped is written while a function is lifted
+ 
+ 
+ def _worker_lift(task):
+@@ -5327,6 +5362,7 @@ def _worker_lift(task):
+     lifter.toc_base = _WORKER_STATE.get("toc_base", 0)
+     lifter.insn_patches = _WORKER_STATE.get("insn_patches", {})
+     lifter.setjmp_marks = _WORKER_STATE.get("setjmp_marks", {})
++    lifter.trap_dropped = _WORKER_STATE.get("trap_dropped", False)
+     results = []
+     for start, end in bounds:
+         blob = b""
+@@ -5363,7 +5399,8 @@ def _parallel_lift(lifter, func_bounds, segs, big_endian, jobs):
+                              lifter.code_lo, lifter.code_hi, lifter.jump_tables,
+                              getattr(lifter, "toc_base", 0),
+                              lifter.insn_patches,
+-                             getattr(lifter, "setjmp_marks", {})))
++                             getattr(lifter, "setjmp_marks", {}),
++                             lifter.trap_dropped))
+     try:
+         for idx0, results, ct, bt in pool.imap_unordered(_worker_lift, tasks):
+             results_by_idx[idx0] = results
+@@ -5457,6 +5494,10 @@ def main() -> None:
+                         help="lfs and stfs keep every bit of a NaN, also of a word that is no float, in every "
+                              "function (all) or in those a text file names (entry addresses, hex, one per line, "
+                              "'#' comments). Default: the C conversions, which can make a signaling NaN quiet")
++    parser.add_argument("--trap-dropped", action="store_true",
++                        help="A dropped branch (bl, b or a taken bc to a target outside the code window) calls the "
++                             "port's ps3_dropped_branch(ctx, site, target, kind) when reached, before what it does "
++                             "today. Default: no call; the comment markers are the same either way")
+     parser.add_argument("--hle-stubs", metavar="FILE", default=None,
+                         help="EBOOT.imports.json ([{library,nid,stub}]). Each "
+                              "import stub address is lifted as ps3_hle_call(nid) "
+@@ -5997,6 +6038,9 @@ def main() -> None:
+         with open(args.keep_nan_bits) as _kf:
+             lifter.keep_nan_bits_at = {int(w, 16) for w in (ln.split("#")[0].strip() for ln in _kf) if w}
+         print(f"  NaN bits kept: {len(lifter.keep_nan_bits_at)} function(s)")
++    if args.trap_dropped:
++        lifter.trap_dropped = True
++        print("  dropped branches trap when reached (ps3_dropped_branch)")
+     if lifter.setjmp_marks or lifter.longjmp_marks:
+         print(f"  setjmp/longjmp host frames: setjmp {', '.join(f'0x{a:08X}' for a in sorted(lifter.setjmp_marks))}"
+               f"; longjmp {', '.join(f'0x{a:08X}' for a in sorted(lifter.longjmp_marks))}")

@@ -31,7 +31,7 @@ class Pinned(unittest.TestCase):
     def test_carried_files_match_the_record(self):
         rc, out = quiet(pinned.main, [])
         self.assertEqual(rc, 0, out)
-        self.assertIn("PINNED OK (25 entries)", out)  # 16 patches, 8 files and the licence
+        self.assertIn("PINNED OK (29 entries)", out)  # 20 patches, 8 files and the licence
 
     def test_a_changed_file_or_patch_fails(self):
         with tempfile.TemporaryDirectory() as d:

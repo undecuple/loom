@@ -2,6 +2,9 @@
 # The native job framework and the bit-exact gate harness on synthetic jobs (no game code or data):
 #   - test_units (registry, completion helpers, big-endian and SPU float helpers, MemIo, record files, comparator),
 #     and the same binary with a planted failing check, which must FAIL;
+#   - test_spu_exact (the public hardware-exact SPU float functions against the internal exact lanes and ISA-rule
+#     values), plain and under ASan and UBSan, and built against two planted faults in a copy of pk_spu_float.h
+#     (the public csflt calling the default; fcgt not reading denormals as zero), each of which must FAIL named tests;
 #   - for each demo body (job:1 Demo.Sum, job:2 Demo.Scale), on records written by make_demo_records.py with
 #     independently computed expectations: the gate must PASS, the flip and noop controls must PASS, and the
 #     planted-fault build (-DPK_JOB_NEGCTL) must FAIL the gate;
@@ -25,7 +28,7 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/devjobs-work.XXXXXX")"
 trap 'rm -rf "$BUILD" "$WORK"' EXIT
 FLAGS=(-std=c++17 -O2 -Wall -Wextra -Werror -ffp-contract=off -fno-fast-math)
 SRC=("$NATIVE"/spurs/pk_job_registry.cpp "$NATIVE"/devjobs/pk_jrec.cpp "$NATIVE"/devjobs/pk_memio.cpp
-     "$NATIVE"/devjobs/pk_gate.cpp)
+     "$NATIVE"/devjobs/pk_gate.cpp "$NATIVE"/devjobs/pk_bench.cpp)
 fails=0; checks=0
 pass() { checks=$((checks + 1)); echo "PASS $*"; }
 fail() { checks=$((checks + 1)); fails=$((fails + 1)); echo "FAIL $*"; }
@@ -40,6 +43,33 @@ build test_units_plant -DPK_UNITS_PLANT "$HERE/test_units.cpp"
 
 if "$BUILD/test_units" > "$WORK/units.log"; then pass "units: $(tail -1 "$WORK/units.log")"; else grep FAIL "$WORK/units.log"; fail "units"; fi
 if "$BUILD/test_units_plant" > "$WORK/plant.log"; then fail "units: planted check not detected"; else pass "units: planted check detected: $(tail -1 "$WORK/plant.log")"; fi
+
+# The public hardware-exact SPU float functions. Plants are sed edits of one line each in a copy of pk_spu_float.h,
+# found first on the include path.
+build_exact() { # name include-dir extra-flags...
+    local name="$1" inc="$2"; shift 2
+    "$CXX" "${FLAGS[@]}" "$@" -I "$inc" "$HERE/test_spu_exact.cpp" -o "$BUILD/$name" 2> "$BUILD/$name.log" || { cat "$BUILD/$name.log"; echo "DEVJOBS FAIL build $name"; exit 1; }
+}
+build_exact spu_exact "$NATIVE/spu_rt"
+build_exact spu_exact_san "$NATIVE/spu_rt" -g -fsanitize=address,undefined -fno-sanitize-recover=all
+if "$BUILD/spu_exact" > "$WORK/exact.log"; then pass "spu exact: $(tail -1 "$WORK/exact.log")"; grep '^ *defaults differ' "$WORK/exact.log"; else grep '^FAIL' "$WORK/exact.log"; fail "spu exact"; fi
+if "$BUILD/spu_exact_san" > "$WORK/exact_san.log" 2>&1; then pass "spu exact, ASan+UBSan: $(tail -1 "$WORK/exact_san.log")"; else tail -20 "$WORK/exact_san.log"; fail "spu exact, ASan+UBSan"; fi
+exact_plant() { # name sed-expression test...
+    local name="$1" expr="$2" t missed=""; shift 2
+    mkdir -p "$BUILD/$name.inc"
+    sed -e "$expr" "$NATIVE/spu_rt/pk_spu_float.h" > "$BUILD/$name.inc/pk_spu_float.h"
+    if [ "$(diff "$NATIVE/spu_rt/pk_spu_float.h" "$BUILD/$name.inc/pk_spu_float.h" | grep -c '^>')" -ne 1 ]; then fail "plant $name: the expression must change exactly one line"; return; fi
+    build_exact "$name" "$BUILD/$name.inc"
+    if "$BUILD/$name" > "$WORK/$name.log"; then fail "plant $name not detected"; return; fi
+    for t in "$@"; do grep -qx "FAIL $t" "$WORK/$name.log" || missed+=" $t"; done
+    if [ -z "$missed" ]; then pass "plant $name detected by $*"; else fail "plant $name: no failure in$missed"; fi
+}
+exact_plant csflt_calls_default \
+    's/^    return s ? pk_spu__sf_pack(s < 0 ? 0x80000000u : 0, s < 0 ? 0u - a : a, (i8 & 0xFF) - 155) : 0;$/    (void)s; return pk_spu_csflt(a, i8);/' \
+    exact.csflt_edges exact.conversions_equal_lanes_every_scale exact.conversions_match_isa_model_every_scale exact.csflt_default_differs_half
+exact_plant fcgt_keeps_denormals \
+    's/^    return pk_spu__sf_key(a) > pk_spu__sf_key(b) ? 0xFFFFFFFFu : 0u;$/    return pk_spu_fcgt(a, b);/' \
+    exact.fcgt_denormal exact.compares_equal_lanes exact.compares_match_isa_model exact.compare_default_differs_on_denormal
 
 python3 -B "$HERE/make_demo_records.py" "$WORK/rec" --seed 1 > "$WORK/make.log" && echo "     $(cat "$WORK/make.log")" || { cat "$WORK/make.log"; fail "records"; }
 gate() { # unit dir label

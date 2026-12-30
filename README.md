@@ -79,18 +79,19 @@ New here? Start with the [code map](docs/code-map.md): every part, its entry poi
 
 | Part | What it is |
 |---|---|
-| [`localbuild/`](localbuild) | The player-facing build. [`derive`](localbuild/derive) runs a title's conversion steps on the player's files; [`toolchain`](localbuild/toolchain) fetches the pinned toolchain without Nix (Linux, Windows, macOS); [`use`](localbuild/use) pins Loom in a port without Nix and installs the addon; [`gdext`](localbuild/gdext) builds the GDExtension (godot-cpp or the C interface, lifted code in parallel chunks); [`launch`](localbuild/launch) shows a scene only after the inputs pass; [`doctor`](localbuild/doctor) checks a player's setup and prints a report safe to share; [`repro`](localbuild/repro) checks that two builds give the same bytes; [`remote`](localbuild/remote) runs heavy builds on a build server |
+| [`localbuild/`](localbuild) | The player-facing build. [`derive`](localbuild/derive) runs a title's conversion steps on the player's files; [`toolchain`](localbuild/toolchain) fetches the pinned toolchain without Nix (Linux, Windows, macOS); [`use`](localbuild/use) pins Loom in a port without Nix and installs the addon; [`gdext`](localbuild/gdext) builds the GDExtension (godot-cpp or the C interface, lifted code in parallel chunks); [`launch`](localbuild/launch) shows a scene only after the inputs pass; [`doctor`](localbuild/doctor) checks a player's setup and prints a report safe to share; [`repro`](localbuild/repro) checks that two builds give the same bytes; [`repin`](localbuild/repin) runs a port's gates against its current Loom and a candidate pin and reports every changed result; [`remote`](localbuild/remote) runs heavy builds on a build server |
 | [`samples/`](samples) | [Weft](samples/weft), a tiny synthetic title that goes through the whole player path: input check, derive, a lift stand-in, the clang build and Godot. The player-facing guide is [docs/building.md](docs/building.md) |
-| [`lift/`](lift) | Route B steps on the player's executable: [`spu`](lift/spu) carves the SPU images (task ELFs, job modules, policy modules), their index and the constants native job bodies read, and carries the SPU lifter (ps3recomp at the same pin, with its own patch series); [`imports`](lift/imports) lists the firmware imports and syscalls against the port's handlers; [`diff`](lift/diff) compares two lift outputs function by function; [`ppu`](lift/ppu) is the PPU lifter (ps3recomp at a pinned commit with a recorded patch series) |
+| [`lift/`](lift) | Route B steps on the player's executable: [`spu`](lift/spu) carves the SPU images (task ELFs, job modules, policy modules), their index and the constants native job bodies read, and carries the SPU lifter (ps3recomp at the same pin, with its own patch series); [`imports`](lift/imports) lists the firmware imports and syscalls against the port's handlers; [`diff`](lift/diff) compares two lift outputs function by function; [`ppu`](lift/ppu) is the PPU lifter (ps3recomp at a pinned commit with a recorded patch series); [`upstream`](lift/upstream) checks a newer ps3recomp commit against both carried series, offline |
 | [`pack/`](pack) | Inputs and assets: the [manifest checker](pack/inputs) and PARAM.SFO reader, a [PSARC reader](pack/psarc), [geometry](pack/geometry) helpers, [glTF packing](pack/gltf) and a content-addressed [generation store](pack/store) |
-| [`addons/port_kit/`](addons/port_kit) | The Godot addon each port installs at `res://addons/port_kit` (`plugin.cfg`, Loom's [`VERSION`](VERSION)): the viewer and menus, pad input, and [`native/`](addons/port_kit/native), the C++ that runs inside the game (the job ABI and registry, big-endian and SPU float helpers, the SPU stopgap adapter and the bit-exact job gate) |
+| [`addons/port_kit/`](addons/port_kit) | The Godot addon each port installs at `res://addons/port_kit` (`plugin.cfg`, Loom's [`VERSION`](VERSION)): the viewer and menus, pad input, and [`native/`](addons/port_kit/native), the C++ that runs inside the game (the job ABI and registry, big-endian and SPU float helpers, the SPU stopgap adapter, the bit-exact job gate and the job bench, the HLE dispatch table and service ABI, and the behaviour check for native rewrites of lifted functions) |
 | [`capture/`](capture) | Headless runs and captures under Xvfb and Mesa: frame dumps, non-blank checks and the frame-time bench |
-| [`fidelity/`](fidelity) | Comparisons against reference captures: image regions, [scene loads](fidelity/scene) at a reference camera, and [pad input](fidelity/pad) poll by poll |
-| [`ci/`](ci) | [Guards](ci/guards) (no keys, no emulation, credits, paths, links, fixture identity), [goal status](ci/goals) for each title's checklist, and [`check`](ci/check), the flake's checks without Nix |
+| [`fidelity/`](fidelity) | Comparisons against reference captures: image regions, [scene loads](fidelity/scene) at a reference camera, [placement](fidelity/placement) of each keyed node, and [pad input](fidelity/pad) poll by poll |
+| [`trace/`](trace) | [`service`](trace/service) compares a port's native service calls with a reference recording of a synthetic contract and names the first boot blocker |
+| [`ci/`](ci) | [Guards](ci/guards) (no keys, no emulation, credits, paths, links, fixture identity), [goal status](ci/goals) for each title's checklist, [`check`](ci/check), the flake's checks without Nix, [`export`](ci/export), the public export's checks, [`runner`](ci/runner), the CI runner, and [`titles`](ci/titles), the lift tools' counts on each title's real inputs |
 | [`sandbox/`](sandbox) | A bwrap runner for anything that touches game files: read-only reference binds, a private output folder, no network |
 | [`nix/`](nix) | The flake: the shared shell, the `mkShell` helper and every check |
 
-`blender/`, `formats/` and `trace/` are reserved for code still to move in from the ports. [docs/moves.md](docs/moves.md)
+`blender/` and `formats/` are reserved for code still to move in from the ports. [docs/moves.md](docs/moves.md)
 lists where each part came from and what comes next.
 
 ## Targets
@@ -104,7 +105,8 @@ lists where each part came from and what comes next.
 
 **Loom is in early development.** The local-build pipeline (input checks, derive steps, GDExtension builds, launch),
 the asset helpers, the headless capture and fidelity tools, the guards and the native job layer are in place and
-tested. The SPU image carve is in place; PPU lifting, shader translation and the native platform services are being moved in from the ports.
+tested. The PPU and SPU lifters (pinned, with their gates), the SPU image carve and the HLE dispatch ABI are in place;
+shader translation and the native platform service providers are still to move in from the ports.
 
 **Known gaps:** comments inside the hunks of the carried lifter patches (`lift/ppu/patches`, `lift/spu/patches`), and
 so in the carried ps3recomp files, still name the title the patches were first written for, its environment switches

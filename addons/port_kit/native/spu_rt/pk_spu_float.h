@@ -17,6 +17,9 @@
  *   - conversions cfltu/cflts (scale 2^(173-i8), clamp, truncate), cuflt/csflt (scale 2^(i8-155), one rounding);
  *   - compares fceq/fcgt/fcmeq/fcmgt (host compares; exponent-255 lanes by the SPU's ordering);
  *   - frsqest and frest (tables of RPCS3's values, see below) and fi (the reference's rounding), with fi_exact beside it.
+ * The hardware's own semantics are public too, as the *_exact functions (fa, fm, fma, the four conversions, the four
+ * compares, fi; see "hardware-exact functions" below), each separate from its default and never used by it except on
+ * exponent-255 lanes.
  * A hardware-exact mode (truncating fa/fm) is possible with the *_exact lane functions here, but it would differ from
  * the frozen port and from every existing capture; switching is a project decision (fidelity tolerance, kz3-godot docs/route-b.md Q9).
  *
@@ -251,6 +254,54 @@ static inline uint32_t pk_spu_fcmgt(uint32_t a, uint32_t b)
     return fabsf(pk_spu_f(a)) > fabsf(pk_spu_f(b)) ? 0xFFFFFFFFu : 0u;
 }
 
+/* ---- hardware-exact functions ----
+ * The SPU's own rules, for a native body whose reference is the hardware rather than the reference runtime: every
+ * conversion truncates, exponent 255 is an ordinary binade (no Inf or NaN), denormal inputs are zero, and results
+ * saturate at the largest magnitude. These are the internal exact lanes (pk_spu__cfl_lane, pk_spu__sf_pack,
+ * pk_spu__sf_key, pk_spu__sf_mag) under public names. The defaults above stay as they are, because the gates compare
+ * against the reference runtime. Where they differ:
+ *   - csflt and cuflt: the defaults round to nearest, these truncate to 24 significant bits. On random words at scale
+ *     155 they differ on about half of all inputs. Below exponent 1 these give 0;
+ *   - cflts and cfltu: the defaults scale a denormal input (2^-149 at i8 = 0 gives 2^24), these read it as 0. On
+ *     normal inputs below exponent 255 they agree;
+ *   - the compares: the defaults order a denormal as nonzero, these compare it as zero (so +0, -0 and every denormal
+ *     are equal). Without denormals they agree.
+ * Only the low 8 bits of i8 count. The ISA defines cflts and cfltu for i8 46..173 and csflt and cuflt for
+ * i8 28..155; outside those ranges these functions extend the same formula. Compares return an all-ones or
+ * all-zero mask. */
+/* float -> s32 of a * 2^(173-i8), truncated toward zero, saturating */
+static inline uint32_t pk_spu_cflts_exact(uint32_t a, int i8) { return pk_spu__cfl_lane(a, 173 - (i8 & 0xFF), 0); }
+/* float -> u32 of a * 2^(173-i8), truncated, saturating; negative inputs give 0 */
+static inline uint32_t pk_spu_cfltu_exact(uint32_t a, int i8) { return pk_spu__cfl_lane(a, 173 - (i8 & 0xFF), 1); }
+/* u32 -> float of a * 2^(i8-155), truncated to 24 significant bits */
+static inline uint32_t pk_spu_cuflt_exact(uint32_t a, int i8)
+{
+    return a ? pk_spu__sf_pack(0, a, (i8 & 0xFF) - 155) : 0;
+}
+/* s32 -> float of a * 2^(i8-155), truncated to 24 significant bits */
+static inline uint32_t pk_spu_csflt_exact(uint32_t a, int i8)
+{
+    const int32_t s = (int32_t)a;
+    return s ? pk_spu__sf_pack(s < 0 ? 0x80000000u : 0, s < 0 ? 0u - a : a, (i8 & 0xFF) - 155) : 0;
+}
+static inline uint32_t pk_spu_fceq_exact(uint32_t a, uint32_t b)
+{
+    return pk_spu__sf_key(a) == pk_spu__sf_key(b) ? 0xFFFFFFFFu : 0u;
+}
+static inline uint32_t pk_spu_fcgt_exact(uint32_t a, uint32_t b)
+{
+    return pk_spu__sf_key(a) > pk_spu__sf_key(b) ? 0xFFFFFFFFu : 0u;
+}
+/* magnitudes */
+static inline uint32_t pk_spu_fcmeq_exact(uint32_t a, uint32_t b)
+{
+    return pk_spu__sf_mag(a) == pk_spu__sf_mag(b) ? 0xFFFFFFFFu : 0u;
+}
+static inline uint32_t pk_spu_fcmgt_exact(uint32_t a, uint32_t b)
+{
+    return pk_spu__sf_mag(a) > pk_spu__sf_mag(b) ? 0xFFFFFFFFu : 0u;
+}
+
 /* ---- reciprocal square root estimate (frsqest) and interpolate (fi) ----
  * SPU ISA v1.2 ("Floating Reciprocal Absolute Square Root Estimate", "Floating Interpolate"): frsqest returns a base
  * and a step in one word (sign, biased exponent, 13-bit base fraction, 10-bit step fraction), which fi turns into an
@@ -260,9 +311,9 @@ static inline uint32_t pk_spu_fcmgt(uint32_t a, uint32_t b)
  * The ISA calls frsqest a table lookup and doesn't give the table. These 64 base/step fractions are the values of
  * spu_frsqest_fraction_lut in RPCS3's rpcs3/Emu/Cell/SPUThread.cpp (GPL-2.0; see CREDITS.md), as ps3recomp carries
  * them, read here as a black box from the frozen KZ3 port's helpers (index i: the result's low 23 bits for input
- * 0x3F000000 | i << 18). No other part of RPCS3 was taken. The index is the input's lowest exponent bit and top five
- * fraction bits (bits 18-23); the result's exponent is (380 - e) >> 1 for input exponent e, or 255 when e is 0; the
- * sign is always 0. Checked against the frozen helpers on all 2^32 inputs by test/devjobs/estimates_oracle.sh. */
+ * 0x3F000000 | i << 18). No other part of RPCS3 was taken. The index is the input's lowest exponent bit and top five fraction bits (bits 18-23); the result's exponent
+ * is (380 - e) >> 1 for input exponent e, or 255 when e is 0; the sign is always 0. Checked against the frozen helpers
+ * on all 2^32 inputs by test/devjobs/estimates_oracle.sh. */
 static const uint32_t pk_spu__frsqest_frac[64] = {
     0x350160u, 0x34E954u, 0x2F993Du, 0x2F993Du, 0x2AA523u, 0x2AA523u, 0x26190Du, 0x26190Du,
     0x21E4F9u, 0x21E4F9u, 0x1E00E9u, 0x1E00E9u, 0x1A5CD9u, 0x1A5CD9u, 0x16F8CBu, 0x16F8CBu,
@@ -286,10 +337,10 @@ static inline uint32_t pk_spu_frsqest(uint32_t x) { return pk_spu__frsqest_t(x, 
  * fraction, 10-bit step fraction), which fi turns into an estimate of 1/x. The ISA doesn't give this table either.
  * These 32 base/step fractions are the values of spu_frest_fraction_lut in RPCS3's rpcs3/Emu/Cell/SPUThread.cpp
  * (GPL-2.0; see CREDITS.md), as ps3recomp carries them, read here as a black box from another port's runtime that
- * carries them (index i: the result's low 23 bits for input 0x3F800000 | i << 18). No other part of RPCS3 was taken.
- * The index is the input's top five fraction bits (bits 18-22); the result's exponent is 253 - e for input exponent e,
- * clamped at 0 (e >= 253 gives exponent 0 with the fraction kept), and the sign is the input's; when e is 0 (zero or
- * denormal) the result is the sign | 0x7FFFFFFF. Checked against that runtime on all 2^32 inputs by test/devjobs/estimates_oracle.sh. */
+ * carries them (index i: the result's low 23 bits for input 0x3F800000 | i << 18). No other part of RPCS3 was taken. The index is the input's top five fraction bits
+ * (bits 18-22); the result's exponent is 253 - e for input exponent e, clamped at 0 (e >= 253 gives exponent 0 with
+ * the fraction kept), and the sign is the input's; when e is 0 (zero or denormal) the result is the sign | 0x7FFFFFFF.
+ * Checked against that runtime on all 2^32 inputs by test/devjobs/estimates_oracle.sh. */
 static const uint32_t pk_spu__frest_frac[32] = {
     0x7FFBE0u, 0x7F87A6u, 0x70EF72u, 0x708B40u, 0x638B12u, 0x633AEAu, 0x5792C4u, 0x574AA0u,
     0x4CCA7Eu, 0x4C9262u, 0x430A44u, 0x42D62Au, 0x3A2E12u, 0x39FDFAu, 0x3215E4u, 0x31F1D2u,
@@ -381,6 +432,16 @@ PK_Q_CVT(cuflt)
 PK_Q_CVT(csflt)
 PK_Q_OP2(fi)
 PK_Q_OP2(fi_exact)
+PK_Q_OP2(fa_exact)
+PK_Q_OP2(fm_exact)
+PK_Q_OP2(fceq_exact)
+PK_Q_OP2(fcgt_exact)
+PK_Q_OP2(fcmeq_exact)
+PK_Q_OP2(fcmgt_exact)
+PK_Q_CVT(cfltu_exact)
+PK_Q_CVT(cflts_exact)
+PK_Q_CVT(cuflt_exact)
+PK_Q_CVT(csflt_exact)
 #undef PK_Q_OP2
 #undef PK_Q_OP3
 #undef PK_Q_CVT
@@ -388,6 +449,13 @@ static inline pk_q pk_q_frsqest(pk_q a)
 {
     pk_q r;
     for (int i = 0; i < 4; i++) r.w[i] = pk_spu_frsqest(a.w[i]);
+    return r;
+}
+/* x*y + z per lane, the product's sign flipped by negp and z's by negc (0 or 0x80000000), as pk_spu_fma_exact */
+static inline pk_q pk_q_fma_exact(pk_q a, pk_q b, pk_q c, uint32_t negp, uint32_t negc)
+{
+    pk_q r;
+    for (int i = 0; i < 4; i++) r.w[i] = pk_spu_fma_exact(a.w[i], b.w[i], c.w[i], negp, negc);
     return r;
 }
 static inline pk_q pk_q_frest(pk_q a)

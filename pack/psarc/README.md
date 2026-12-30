@@ -26,19 +26,23 @@ From Python: `with psarc.Archive(path) as a: a.read(name)`, `a.chunks(entry)` fo
   room for a dictionary as large as the largest block ("an LZMA block needs more than 128 MiB to unpack").
   A manifest over 16 MiB, a table of contents that reaches into the data, and a stored block over twice the block size
   (and 1 KiB) are refused before they are read, and so is a name over 4,096 bytes. The table of contents and the names
-  are held in memory. Where memory still runs
-  out, the command exits with 2.
+  are held in memory. Where memory still runs out, the command exits with 2.
 - **Encrypted inputs are refused** with what to supply instead: an encrypted table of contents (flag 4), or an
   EDAT/SDAT (`NPD`) or SELF (`SCE`) container given in place of an archive. Nothing here decrypts or holds keys.
 - **Extraction** writes only inside OUT, and never through a link inside it (OUT itself may be one). Python before 3.12
   can't tell a Windows junction from a folder.
-  - It refuses names with `..`, empty parts or a NUL byte, and two different names for one file (`a` and `/a`, or `a`
-    and `A` on a disk that ignores case). Slashes at the start are dropped.
+  - It refuses names with `..`, empty parts or a NUL byte. Slashes at the start are dropped.
+  - It refuses two different names for one file: `a` and `/a` anywhere, and `a` and `A` on a disk that ignores case, as
+    macOS and Windows usually have. The run stops there; `--only` picks one of the two, since its patterns heed case.
+    One case isn't caught: `a` and `A` on a disk that ignores case and gives files no lasting number either (some
+    network shares). There the later one replaces the earlier.
   - On Windows it also refuses names that Windows would read as something else: a drive or a stream (`C:x`, `a:b`), a
     device (`NUL`, `con.txt`), wildcards, or a dot or space at the end.
   - Each file is written first as a new one with a random name (`.<32 hex digits>.part`), then renamed. If the entry is
     damaged or the run is interrupted, the new file is removed and an older one of that name stays. Files already
     extracted stay too, and the `--sha256` list is not written.
+  - Links are looked for just before each file is written. A program that swaps a folder for a link at that moment could
+    still send a file elsewhere, so extract into a folder that only you can write to.
 - **Not covered:** patch formats that are not PSARC (for example an update's `.pspatch` folders) need their own
   reader.
 
@@ -49,7 +53,7 @@ The checks added in 0.2.1 were compared with 0.2.0's reader on the main data arc
 3,950 entries): `info` and `list` gave the same output, four extracted files were the same, and no limit was reached.
 Nothing from either archive is in this repository.
 
-**Test:** `python3 -m unittest discover -s pack/psarc`: 28 tests on synthetic archives. They cover both compressions,
+**Test:** `python3 -m unittest discover -s pack/psarc`: 29 tests on synthetic archives. They cover both compressions,
 every block-table width, a sparse archive with an entry past 4 GiB, every truncation, fifteen kinds of damage, limits on
 memory and time, encrypted inputs, repeated names, the CLI, and extraction: names, links, a failed or interrupted run.
 The Windows name rules are tested as a rule, not on Windows.

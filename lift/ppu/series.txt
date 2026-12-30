@@ -16,3 +16,7 @@ loom 2236-ppu-main-thread-cost.patch
 loom 2245-ppu-vmx-wide-vr-stores.patch
 loom 3004-ppu-lifter-jump-table-hints.patch
 loom 3005-ppu-lifter-stable-chunks-overrides-header.patch
+loom 3006-ppu-lifter-import-stub-saves-toc.patch
+loom 3007-ppu-lifter-keep-nan-bits-option.patch
+loom 3008-ppu-lifter-trap-dropped-option.patch
+loom 3009-ppu-lifter-site-hooks-option.patch

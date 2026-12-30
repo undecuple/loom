@@ -140,28 +140,32 @@
   {
    "id": "loom-6239108/F9",
    "title": "A source rename can leave stale scene metadata",
-   "status": "not addressed",
-   "change": null,
+   "status": "open",
+   "change": "PR #72",
    "paths": [
-    "localbuild/derive/derive.py"
+    "localbuild/derive/derive.py",
+    "localbuild/derive/test_derive.py",
+    "localbuild/derive/README.md"
    ],
-   "test": null,
-   "control": null,
-   "semantics": null,
-   "limitation": "Not fixed: the cache key holds content hashes and the unexpanded command, not the file names a converter sees. Rebuild name-sensitive steps with --force after a rename."
+   "test": "python3 -W error::ResourceWarning -m unittest discover -s localbuild/derive",
+   "control": "Input names left out of the record, or left out of the comparison: the three new rename tests fail. Every old record kept instead of only adopted ones: the rerun-once test fails; names not written for an adopted step: its test fails.",
+   "semantics": "Each step record holds input_names (each input's reference and, for a file, the name the tool is given); a record without them reruns its step once, unless adopt made it: then run writes the names into it without rerunning, keeping the adopted output.",
+   "limitation": "A folder input's own name is not recorded, so a converter that names its result after the folder it is given is not rerun when only that name changes."
   },
   {
    "id": "loom-6239108/F10",
    "title": "A linked subdirectory silently disappears from folder hashes",
-   "status": "not addressed",
-   "change": null,
+   "status": "open",
+   "change": "PR #73",
    "paths": [
-    "localbuild/derive/derive.py"
+    "localbuild/derive/derive.py",
+    "localbuild/derive/test_derive.py",
+    "localbuild/derive/README.md"
    ],
-   "test": null,
-   "control": null,
-   "semantics": null,
-   "limitation": "Not fixed: a directory link inside an input folder is skipped by the folder hash."
+   "test": "python3 -W error::ResourceWarning -m unittest discover -s localbuild/derive",
+   "control": "With the folder-link check removed, the linked-subfolder tests for an input folder and a tool's folder fail. A forced run that ignores the link, or an old folder removed by following its links: the output-link test fails; a staging folder kept after a step writes a link: its test fails.",
+   "semantics": "A folder link inside an input folder or a tool's folder stops plan, run and adopt (exit 2), each with its own advice; before, the folder was left out of the hash. A link left in a step's own folder blocks the step and its users until run --force replaces the outputs, removing the link without following it.",
+   "limitation": "Mount points inside an input folder are still entered and hashed like any folder."
   },
   {
    "id": "loom-6239108/F11",

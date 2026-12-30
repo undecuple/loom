@@ -5,13 +5,13 @@
 #include <godot_cpp/core/defs.hpp>
 #include <godot_cpp/godot.hpp>
 
-#include "weft_lift.h"
+#include "weft_classes.h"
 
 using namespace godot;
 
 static void weft_initialize(ModuleInitializationLevel level) {
   if (level != MODULE_INITIALIZATION_LEVEL_SCENE) return;
-  GDREGISTER_CLASS(WeftLift);
+  weft_register_classes();
 }
 
 static void weft_terminate(ModuleInitializationLevel) {}

@@ -34,63 +34,9 @@ std::string hexbyte(int v)
     return b;
 }
 
-/* ---- the generic whole-job unit "job:<key>" ---- */
-int run_job_unit(uint32_t key, const Record& rec, Mode mode, Actual& act, std::string& err)
+/* the run's outputs in the record's vocabulary */
+void job_outputs(const MemIo& mem, uint32_t status, Actual& act)
 {
-    const Blob* params = rec.find("in.params");
-    if (!params) {
-        err = "record has no in.params";
-        return 1;
-    }
-    uint32_t status = 0;
-    MemIo mem;
-    if (mode == Mode::Normal) {
-        const pk_job_desc* d = pk_jobs_find(key);
-        if (!d) {
-            char hex[16];
-            std::snprintf(hex, sizeof hex, "%02x:%06x", key >> 24, key & 0xFFFFFFu);
-            err = std::string("no native body registered for key ") + hex;
-            return 1;
-        }
-        for (const Blob* b : rec.all("in.mem")) mem.add_readable(b->ea, b->data.data(), b->data.size());
-        if (const Blob* dec = rec.find("in.dec")) { /* the captured decrementer (stopgap bodies; see pk_memio.h) */
-            const Blob* dw = rec.find("meta.dec_writes");
-            if (dec->data.size() % 4 || (dw && dw->data.size() % 8)) {
-                err = "in.dec or meta.dec_writes is not a whole number of u32 values";
-                return 1;
-            }
-            auto le = [](const uint8_t* p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; };
-            std::vector<uint32_t> reads;
-            for (size_t i = 0; i < dec->data.size(); i += 4) reads.push_back(le(dec->data.data() + i));
-            std::vector<std::pair<uint32_t, uint32_t>> writes;
-            if (dw)
-                for (size_t i = 0; i < dw->data.size(); i += 8) writes.emplace_back(le(dw->data.data() + i), le(dw->data.data() + i + 4));
-            mem.set_decrementer(std::move(reads), std::move(writes));
-        }
-        std::vector<uint8_t> scratch(d->scratch_size ? d->scratch_size : 1);
-        pk_job_consts consts{nullptr, 0};
-        const Blob* cb = rec.find("in.consts");
-        if (cb) consts = pk_job_consts{cb->data.data(), (uint32_t)cb->data.size()};
-        pk_job_args a;
-        a.key = key;
-        a.params = params->data.data();
-        a.params_size = (uint32_t)params->data.size();
-        a.consts = cb ? &consts : nullptr;
-        a.scratch = scratch.data();
-        a.scratch_size = (uint32_t)scratch.size();
-        status = (uint32_t)pk_jobs_run(key, &a, mem.io());
-        if (mem.misses()) {
-            char m[96];
-            std::snprintf(m, sizeof m, "read outside the recorded memory at 0x%llx", (unsigned long long)mem.first_miss());
-            err = m;
-            return 1;
-        }
-        const std::string dec = mem.decrementer_difference();
-        if (!dec.empty()) {
-            err = "decrementer: " + dec;
-            return 1;
-        }
-    }
     uint8_t st[4];
     pk_put_be32(st, status);
     act.add("out.status", st, 4);
@@ -103,7 +49,24 @@ int run_job_unit(uint32_t key, const Record& rec, Mode mode, Actual& act, std::s
     }
     act.add("out.events", ev.data(), ev.size());
     for (const auto& s : mem.write_segments()) act.add("out.mem", s.second.data(), s.second.size(), s.first);
-    return 0;
+}
+
+/* ---- the generic whole-job unit "job:<key>" ---- */
+int run_job_unit(uint32_t key, const Record& rec, Mode mode, Actual& act, std::string& err)
+{
+    if (!rec.find("in.params")) {
+        err = "record has no in.params";
+        return 1;
+    }
+    if (mode == Mode::Noop) {
+        const MemIo mem;
+        job_outputs(mem, 0, act);
+        return 0;
+    }
+    JobCall call;
+    if (prepare_job_call(key, rec, call, err)) return 1;
+    const uint32_t status = (uint32_t)pk_jobs_run(key, &call.args, call.mem.io());
+    return finish_job_call(call, status, act, err);
 }
 
 bool is_dir(const std::string& p)
@@ -271,6 +234,10 @@ std::string records_sha256(const std::vector<std::string>& files)
 
 } // namespace
 
+void collect_records(const std::string& arg, std::vector<std::string>& out) { collect(arg, out); }
+std::string sha256_file(const std::string& path) { return file_sha256(path); }
+std::string sha256_records(const std::vector<std::string>& files) { return records_sha256(files); }
+
 void register_adapter(const Adapter& a) { registry().push_back(a); }
 
 const Adapter* find_adapter(const std::string& unit)
@@ -281,6 +248,66 @@ const Adapter* find_adapter(const std::string& unit)
 }
 
 const std::vector<Adapter>& adapters() { return registry(); }
+
+int prepare_job_call(uint32_t key, const Record& rec, JobCall& call, std::string& err)
+{
+    const Blob* params = rec.find("in.params");
+    if (!params) {
+        err = "record has no in.params";
+        return 1;
+    }
+    const pk_job_desc* d = pk_jobs_find(key);
+    if (!d) {
+        char hex[16];
+        std::snprintf(hex, sizeof hex, "%02x:%06x", key >> 24, key & 0xFFFFFFu);
+        err = std::string("no native body registered for key ") + hex;
+        return 1;
+    }
+    call.desc = d;
+    for (const Blob* b : rec.all("in.mem")) call.mem.add_readable(b->ea, b->data.data(), b->data.size());
+    if (const Blob* dec = rec.find("in.dec")) { /* the captured decrementer (stopgap bodies; see pk_memio.h) */
+        const Blob* dw = rec.find("meta.dec_writes");
+        if (dec->data.size() % 4 || (dw && dw->data.size() % 8)) {
+            err = "in.dec or meta.dec_writes is not a whole number of u32 values";
+            return 1;
+        }
+        auto le = [](const uint8_t* p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; };
+        std::vector<uint32_t> reads;
+        for (size_t i = 0; i < dec->data.size(); i += 4) reads.push_back(le(dec->data.data() + i));
+        std::vector<std::pair<uint32_t, uint32_t>> writes;
+        if (dw)
+            for (size_t i = 0; i < dw->data.size(); i += 8) writes.emplace_back(le(dw->data.data() + i), le(dw->data.data() + i + 4));
+        call.mem.set_decrementer(std::move(reads), std::move(writes));
+    }
+    call.scratch.assign(d->scratch_size ? d->scratch_size : 1, 0);
+    const Blob* cb = rec.find("in.consts");
+    if (cb) call.consts = pk_job_consts{cb->data.data(), (uint32_t)cb->data.size()};
+    call.args = pk_job_args{};
+    call.args.key = key;
+    call.args.params = params->data.data();
+    call.args.params_size = (uint32_t)params->data.size();
+    call.args.consts = cb ? &call.consts : nullptr;
+    call.args.scratch = call.scratch.data();
+    call.args.scratch_size = (uint32_t)call.scratch.size();
+    return 0;
+}
+
+int finish_job_call(const JobCall& call, uint32_t status, Actual& act, std::string& err)
+{
+    if (call.mem.misses()) {
+        char m[96];
+        std::snprintf(m, sizeof m, "read outside the recorded memory at 0x%llx", (unsigned long long)call.mem.first_miss());
+        err = m;
+        return 1;
+    }
+    const std::string dec = call.mem.decrementer_difference();
+    if (!dec.empty()) {
+        err = "decrementer: " + dec;
+        return 1;
+    }
+    job_outputs(call.mem, status, act);
+    return 0;
+}
 
 std::string compare(const Record& rec, const Actual& act)
 {

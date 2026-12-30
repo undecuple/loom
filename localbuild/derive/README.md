@@ -37,7 +37,7 @@ only what changed, and keeps everything it writes private.
 | `cmd` | argv, never a shell line. `{in:NAME}` is an input's absolute path, `{tool:NAME}` a named tool's real path, `{out}` the step's output folder, `{repo}` the title repository. The tool runs in the repository, with `PORT_DERIVE_STEP`, `PORT_DERIVE_OUT` and `PORT_TOOL_<NAME>` (one per named tool) set |
 | `tool_files` | The title's files the tool depends on (scripts, pins, patch lists). Their hashes are recorded, so editing one reruns the step |
 | `tools` | Names of programs the build provides (`--tool NAME=PATH`). Each one's content hash is recorded (a folder skips `.git`, `__pycache__` and `*.pyc`), so a new pin reruns the step; a missing one blocks it |
-| `inputs` | `input:PATH`: one of the player's files or folders. If PATH's first part is a role given with `--input ROLE=DIR`, the rest is under DIR (`input:disc` alone is DIR itself); otherwise PATH is under `--inputs`. `step:ID/PATH`: an earlier step's output, one it declares or a path inside a declared folder (a name it never declares is refused). A cycle, a forward reference, `..` or an absolute path is refused. An input may be a link (the player's choice); links inside an input folder are refused |
+| `inputs` | `input:PATH`: one of the player's files or folders. If PATH's first part is a role given with `--input ROLE=DIR`, the rest is under DIR (`input:disc` alone is DIR itself); otherwise PATH is under `--inputs`. `step:ID/PATH`: an earlier step's output, one it declares or a path inside a declared folder (a name it never declares is refused). A cycle, a forward reference, `..` or an absolute path is refused. An input may be a link (the player's choice); a link inside an input folder, to a file or a folder, is refused, never skipped, so nothing reached through it can change unseen (link the folder itself as a top-level input instead). A tool's folder is held to the same rule (copy the files into the tool folder, or declare the linked folder as an input of the step instead) |
 | `outputs` | Files or folders the tool must leave in `{out}` |
 | `timeout` | Optional, in seconds |
 
@@ -75,6 +75,10 @@ python3 $D leaks --work local/derived --path ~/game out/project   # the built pr
     `step ID not run: missing input NAME (step:...)`;
   - `--only ID` runs a step and what it needs;
   - `--force` reruns everything selected.
+- **A link inside a step's own folder** (an earlier derive skipped linked folders, so an old `WORK/ID` may hold one)
+  blocks that step in `plan` and `run`, and the steps that use it, with the advice to `run --force`. A forced run
+  replaces the step's outputs: the old folder is removed without following links (the link itself goes, never what
+  it points to). A step that writes a link among its new files fails and keeps nothing.
 - **A step writes into a fresh folder,** which replaces `WORK/ID` only when the tool exited 0 and left every output.
   A failed or interrupted run leaves the previous result, never a partial one, and stops the steps after it. The
   staging folder is new for every run (`WORK/.ID.running-*`, `WORK/.ID.adopting-*`): an earlier run's leftovers,
@@ -100,6 +104,12 @@ python3 $D leaks --work local/derived --path ~/game out/project   # the built pr
 - **The record, `WORK/ID/.derive.json`, holds:**
   - the version and argv;
   - the sha256 of each input (a folder hashes its sorted file list and contents) and of each tool file;
+  - each input's reference and, for a file, the name the tool is given. A converter may name its result after its
+    source (a scene called after its file), so a renamed copy with the same bytes reruns the step. A folder's own name
+    is left out, so a role folder can move or be reached through a link without a rebuild; the names inside it are
+    in its hash. A record written before these names were kept reruns its step once, unless `adopt` made it: then,
+    while its inputs, tools and outputs still match, `plan` says so and the next `run` writes the names into the
+    record without rerunning the step, so an adopted output is kept;
   - the sha256 of every output file, and how many came out unchanged;
   - the run time.
 
@@ -157,8 +167,10 @@ The tests use synthetic files and a synthetic tool. They check:
 - `--only` selects a step and what it needs;
 - the hash cache reads nothing unchanged on a second plan, reads only the changed file after an edit, and `--rehash` reads everything;
 - roles (a linked folder and a file, given separately or as a map) replace `--inputs`; a missing role blocks its step; malformed or repeated roles are refused;
+- links: a linked folder or file inside an input folder or a tool's folder is refused, each with its own advice; an input that is itself a link is followed; a linked folder left in a step's own folder blocks the step and the steps that use it until `run --force` replaces it, and a sentinel behind the link survives; a step that writes a link keeps nothing and leaves no staging folder;
 - named tools: a missing tool blocks with a hint; the path and `PORT_TOOL_<NAME>` reach the step; `--tool-map` works; `.git` changes are ignored; a changed tool reruns the step;
 - `adopt` records existing outputs without running the step (copied, not moved), and the step reruns once its input changes; a missing folder, missing outputs or an unknown step are refused;
+- a record without input names (as 0.2.0 wrote it) reruns its step once; one that `adopt` made keeps its output, and `run` only writes the names into it (`plan` writes nothing);
 - fourteen bad declarations are refused;
 - `guard` catches a renamed derived file and a copied step folder.
 - both scans, on a release folder holding a derived copy and a log with the work folder: the folder fails, each

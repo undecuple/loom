@@ -222,6 +222,122 @@ class ImportStatus(unittest.TestCase):
             rc, out, ids = self.marked(text)
             self.assertEqual(ids, ["0x33333333"], (text, out))
 
+    # ---- functions that promise more than their return value (--promises, --reviewed) ----
+    PROMISES = {"schema": "loom.import-promises/1", "promises": [
+        {"nid": "0x22222222", "name": "demoOpen", "promises": "callback", "source": "a header:12"},
+        {"nid": "0x33333333", "name": "demoLoadAsync", "promises": "later result", "source": "a header:40"},
+        {"nid": "0x99999999", "name": "demoNotImported", "promises": "event queue", "source": "a header:7"}]}
+    REVIEWED = "# looked at\n0x22222222 answers 0x80410703: the caller gives up on any error\n"
+
+    def promised(self, *extra, reviewed=None, reg=FULL, promises=None):
+        argv = ["--promises", self.put("promises.json", promises or self.PROMISES), *extra]
+        if reviewed is not None:
+            argv += ["--reviewed", self.put("reviewed.txt", reviewed)]
+        return self.run_status(reg, *argv)
+
+    def test_an_unreviewed_stub_that_promises_a_callback_fails(self):
+        """The must-fail control: 0x22222222 is a reviewed stub, and on the list."""
+        rc, out = self.promised()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("PROBLEM sysPrxForUser 0x22222222 f22: a fixed answer, but it promises a callback (demoOpen, a "
+                      "header:12); --reviewed needs a row that says why nothing waits for it", out)
+        self.assertIn("promises_unreviewed=1", out)
+        self.assertEqual(self.run_status(FULL)[0], 0)          # the same registry passes without the list
+
+    def test_a_reviewed_one_passes(self):
+        rc, out = self.promised(reviewed=self.REVIEWED)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("promises_native=1 promises_reviewed=1 promises_unreviewed=0", out)
+        self.assertIn("REVIEWED 0x22222222 f22 promises a callback, answers 0x80410703: the caller gives up on any "
+                      "error", out)
+
+    def test_a_native_one_is_listed_not_failed(self):
+        rc, out = self.promised(reviewed=self.REVIEWED)
+        self.assertIn("LOOK AT 0x33333333 f33: native, and it promises a later result (demoLoadAsync, a "
+                      "header:40)", out)
+        self.assertNotIn("99999999", out)                       # on the list, but not imported
+
+    def test_a_reviewed_row_nothing_uses_fails(self):
+        for nid, why in (("0x33333333", "its row is native now"), ("0x99999999", "the executable doesn't import it"),
+                         ("0x11111111", "no list says it promises anything")):
+            with self.subTest(nid=nid):
+                rc, out = self.promised(reviewed=self.REVIEWED + f"{nid} answers 0: old\n")
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"PROBLEM --reviewed {nid}: {why}; remove the row", out)
+
+    def test_a_port_adds_its_own_list(self):
+        mine = {"schema": "loom.import-promises/1", "promises": [
+            {"nid": "0x44444444", "name": "demoMine", "promises": "callback", "source": "our notes"}]}
+        reg = registry([("0x11111111", "sysPrxForUser", "native"), ("0x22222222", "sysPrxForUser", "native"),
+                        ("0x33333333", "cellFs", "native"), ("0x44444444", "cellFs", "reviewed-stub")])
+        elf = self.put("four.ELF", make_elf(MODULES + [("cellMore", [0x44444444], 0)]))
+        argv = ["--promises", self.put("promises.json", self.PROMISES), "--promises", self.put("mine.json", mine)]
+        rc, out = self.run_status(reg, *argv, elf=elf)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("cellMore 0x44444444 f44: a fixed answer, but it promises a callback (demoMine, our notes)", out)
+        self.assertIn("promises_native=2", out)
+
+    def test_the_later_list_wins_for_one_nid(self):
+        """Loom may add a function that a port already lists: that must not break the port's check."""
+        mine = {"schema": "loom.import-promises/1", "promises": [
+            {"nid": "0x22222222", "name": "ourOpen", "promises": "later result", "source": "our notes"}]}
+        first, second = self.put("promises.json", self.PROMISES), self.put("mine.json", mine)
+        rc, out = self.run_status(FULL, "--promises", first, "--promises", second)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("it promises a later result (ourOpen, our notes)", out)
+        self.assertNotIn("demoOpen,", out)
+        self.assertIn(f"NOTE 0x22222222: {second} (later result) replaces {first} (callback)\n", out)
+        rc, out = self.run_status(FULL, "--promises", first, "--promises", first, "--quiet")
+        self.assertEqual(rc, 1, out)                             # the stub still needs its row
+        self.assertNotIn("NOTE", out)                            # the same row twice is no news
+
+    def test_the_answer_is_a_number_and_the_reason_has_words(self):
+        for text, ok in (("0x22222222 answers 0: the caller polls", True), ("0x22222222 answers -1: gives up", True),
+                         ("0x22222222 answers 0x80410703: gives up", True), ("22222222 answers 0: x", False),
+                         ("0x22222222 answers banana: x", False), ("0x22222222 answers 0x: x", False),
+                         ("0x22222222 answers 0: :", False), ("0x22222222 answers 0x123456789: x", False)):
+            with self.subTest(text=text):
+                self.assertEqual(self.promised(reviewed=text + "\n")[0], 0 if ok else 2)
+        path = self.put("short.txt", "0x5 answers 0: a short NID, as in the other files\n")
+        self.assertEqual(import_status.load_reviewed(path), {5: "answers 0: a short NID, as in the other files"})
+
+    def test_an_empty_reviewed_path_is_not_ignored(self):
+        self.assertEqual(self.promised("--reviewed", "")[0], 2)
+        rc, out = self.run_status(FULL, "--reviewed", "")
+        self.assertEqual((rc, "--reviewed needs --promises" in out), (2, True), out)
+
+    def test_bad_promise_files_exit_2(self):
+        row = self.PROMISES["promises"][0]
+        for rows, why in (([row, row], "given twice"), ([dict(row, promises="luck")], "'luck' is not"),
+                          ([dict(row, promises=["callback"])], "['callback'] is not"), (["callback"], "not an object"),
+                          ([dict(row, source="")], "no source"), ([dict(row, name="")], "no name"), ([], "no rows")):
+            with self.subTest(why=why):
+                rc, out = self.promised(promises={"schema": "loom.import-promises/1", "promises": rows})
+                self.assertEqual(rc, 2, out)
+                self.assertIn(why, out)
+        for text, why in (("0x22222222 fine\n", "answers VALUE: reason"),
+                          ("0x22222222 answers 0:\n", "answers VALUE"),
+                          (self.REVIEWED * 2, "given twice")):
+            with self.subTest(why=why):
+                rc, out = self.promised(reviewed=text)
+                self.assertEqual(rc, 2, out)
+                self.assertIn(why, out)
+        rc, out = self.run_status(FULL, "--reviewed", self.put("reviewed.txt", self.REVIEWED))
+        self.assertEqual(rc, 2, out)
+        self.assertIn("--reviewed needs --promises", out)
+
+    def test_looms_own_list_loads_and_names_its_sources(self):
+        rows = import_status.load_promises([import_status.PROMISES])
+        self.assertGreaterEqual(len(rows), 55)
+        self.assertFalse([r["name"] for r in rows.values() if "Exception" in r["name"]])     # they fire on a fault only
+        self.assertEqual((rows[0x377E0CD9]["name"], rows[0x377E0CD9]["promises"]),
+                         ("audioSetNotifyEventQueue", "event queue"))
+        for nid, row in rows.items():
+            self.assertRegex(row["source"],
+                             r"^PSL1GHT [0-9a-f]{8} ppu/\S+\.h:\d+( \((the name|commented out there)\))?$")
+        rc, out = self.run_status(FULL, "--promises", import_status.PROMISES)
+        self.assertEqual(rc, 0, out)
+
     def test_bad_inputs_exit_2(self):
         self.assertEqual(self.run_status({"schema": "other"})[0], 2)
         self.assertEqual(self.run_status(registry([("1234", "a", "native")]))[0], 2)
@@ -235,6 +351,12 @@ class ImportStatus(unittest.TestCase):
             data = json.load(f)
         self.assertEqual(data["schema"], "loom.import-status/1")
         self.assertEqual(data["counts"]["reviewed_stub"], 1)
+        self.promised("--json", out, reviewed=self.REVIEWED)
+        with open(out) as f:
+            rows = {r["id"]: r for r in json.load(f)["rows"]}
+        self.assertEqual([rows["0x22222222"][k] for k in ("promises", "promise_source", "reviewed")],
+                         ["callback", "demoOpen, a header:12", "answers 0x80410703: the caller gives up on any error"])
+        self.assertIsNone(rows["0x11111111"]["promises"])
 
 
 if __name__ == "__main__":

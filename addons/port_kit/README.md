@@ -31,7 +31,7 @@ dock rereads when a file changes, or on Refresh. The reports hold counts, key nu
 A scene viewer for converted scenes and fixtures.
 
 ```sh
-godot --path PROJECT res://addons/port_kit/viewer/viewer.tscn -- scene.glb [--pose pose.json]
+godot --path PROJECT res://addons/port_kit/viewer/viewer.tscn -- scene.glb [--pose pose.json] [--plan plan.json]
 godot --path PROJECT res://addons/port_kit/viewer/viewer.tscn            # the procedural demo yard
 ```
 
@@ -40,7 +40,21 @@ godot --path PROJECT res://addons/port_kit/viewer/viewer.tscn            # the p
 - **Poses:** `{"eye": [x, y, z], "target": [x, y, z], "fov": degrees}`. Non-finite values, a FOV outside 1-179,
   an eye on its target and a straight-up view are refused.
 - **Controls:** RMB look, WASD fly, Q/E down and up, Shift four times faster, R back to the first camera, Esc quit.
-- **Exit 2** when the GLB is unreadable or has no visible geometry, or the pose is invalid.
+- **Exit 2** when the GLB is unreadable or has no visible geometry, or the pose or animation plan is invalid.
+- **Animation bake rate:** `read_scene(path, bake_hz)`. Godot samples every glTF animation on one grid from time 0;
+  `bake_hz` 0 keeps the engine's default (30 Hz in Godot 4.7, which drops keys between grid points), and a rate up
+  to 120 Hz bakes on that grid (untrimmed, constant tracks removed). Any other rate is refused. The rate comes from
+  an animation plan (`pack/gltf/anim_plan.py`): `plan_rate(glb, plan)` returns it only when the plan names this
+  GLB's SHA-256, a well-formed engine version (`engine_key`: `MAJOR.MINOR[.PATCH]`, the whole text; a malformed one
+  is reported), the `loom.animation-plan/1` schema, the default import flags and a policy: `linear-grid-v1` made for
+  this engine version (compared as numbers, a missing patch read as 0) with rate 0 or a rate among the plan's
+  candidates, which must hold the base rates 30, 60 and 120 (any other candidate is a hint the planner recorded;
+  `planned_rate`) and the planner's key-time tolerance (`time_tolerance_s` 1e-5, `time_tolerance_ulps` 2;
+  `planned_tolerance`), or `engine-default` with rate 0 (the engine's own call, for a GLB the planner could not settle),
+  on any engine version. It returns -1 otherwise; `--plan` does the same on the command line. Without a plan
+  the GLB loads as before. `world_scene(folder, bake_hz)` passes the rate on for `station.glb`; a prebuilt `world.scn` keeps the
+  tracks it was baked with, so its producer bakes at the plan's rate and rebuilds when the GLB, plan or engine
+  changes. The regression is `fidelity/scene/test_anim_bake.py`.
 - **Embedding:** set `use_command_line = false` to embed the viewer in a scene or a test. It then shows the demo
   yard, and `read_scene`, `frame_scene` and `load_pose` are called directly.
 - **`demo_yard.gd`:** an original pump station built from boxes and labels, with no game art. It is the no-argument
@@ -71,7 +85,10 @@ It then runs:
   (accepted, another title's, a broken glyph, an over-long label);
 - a capture of the start menu on Forward+, where the selected row must show the accent colour;
 - `check_framing` and `check_viewer` headless: the yard, flying and Shift, the R reset, a pose and seven refused
-  poses, a synthetic GLB written, read and framed, and refused paths;
+  poses, a synthetic GLB written, read and framed, refused paths, the command line after `--` (four accepted and
+  eight refused argument lists), engine versions (`engine_key`: 4.8 equals 4.8.0, 4.7.2 differs from 4.7.3,
+  twelve malformed, trailing newlines among them), planned rates (`planned_rate`: four accepted, ten refused) and
+  tolerances (`planned_tolerance`: the planner's, also as JSON, accepted; eight others refused);
 - a capture of the yard on Forward+ (lavapipe), which must be busy and colourful, with an impossible check as a
   negative control;
 - a run with a missing GLB, which must exit 2;

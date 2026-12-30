@@ -2,6 +2,10 @@
 
 The Godot cases need godot on PATH (the flake's gltf check); without it they are skipped and the packing cases run."""
 import base64
+import contextlib
+import copy
+import inspect
+import io
 import json
 import os
 from pathlib import Path
@@ -9,11 +13,15 @@ import shutil
 import struct
 import sys
 import tempfile
+import time
 import unittest
 import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from import_scene import import_scene, pack  # noqa: E402
+from import_scene import import_scene, main, pack  # noqa: E402
+import anim_plan  # noqa: E402
+from test_anim_plan import fake_godot, fake_plans  # noqa: E402
+from unittest.mock import patch  # noqa: E402
 
 GODOT = shutil.which("godot")
 SIDECAR = "model.instance-colors.bin"
@@ -117,6 +125,178 @@ class ImportTest(unittest.TestCase):
             import_scene(self.path, self.output)
         self.assertEqual(list(self.output.iterdir()), [first])
         self.assertEqual(first.read_bytes(), data)
+
+    def animate(self, *clips, interpolation="LINEAR"):
+        """Move node 1 along X through 0, 1, 0 in each clip: (name, rate) puts the keys at 0, 1/rate and 2/rate s
+        (LINEAR unless given), with the rate as Spindle's extras.spindle_fps hint. The keys go in anim.bin. Each call
+        starts again from the static export."""
+        self.static = getattr(self, "static", None) or copy.deepcopy(self.doc)
+        self.doc = copy.deepcopy(self.static)
+        blob = b""
+        self.doc["animations"] = []
+        for name, rate in clips:
+            first = len(self.doc["accessors"])
+            buffer = len(self.doc["buffers"])
+            keys = struct.pack("<3f", 0, 1/rate, 2/rate) + struct.pack("<9f", 3,0,0, 4,0,0, 3,0,0)
+            self.doc["bufferViews"] += [{"buffer": buffer, "byteOffset": len(blob), "byteLength": 12},
+                                        {"buffer": buffer, "byteOffset": len(blob) + 12, "byteLength": 36}]
+            self.doc["accessors"] += [
+                {"bufferView": len(self.doc["bufferViews"]) - 2, "componentType": 5126, "type": "SCALAR",
+                 "count": 3, "min": [0], "max": [2/rate]},
+                {"bufferView": len(self.doc["bufferViews"]) - 1, "componentType": 5126, "type": "VEC3", "count": 3}]
+            self.doc["animations"].append({
+                "name": name, "extras": {"spindle_fps": rate},
+                "channels": [{"sampler": 0, "target": {"node": 1, "path": "translation"}}],
+                "samplers": [{"input": first, "output": first + 1, "interpolation": interpolation}]})
+            blob += keys
+        (self.folder/"anim.bin").write_bytes(blob)
+        self.doc["buffers"].append({"uri": "anim.bin", "byteLength": len(blob)})
+        self.write()
+
+    @unittest.skipUnless(GODOT, "needs godot on PATH")
+    def test_animated_import_keeps_a_plan(self):
+        static, _ = import_scene(self.path, self.output)
+        self.assertEqual(sorted(p.name for p in self.output.iterdir()), [static.name])      # no plan
+        self.animate(("pulse60", 60))
+        dest, report = import_scene(self.path, self.output)
+        self.assertTrue(report.startswith("Imported scene meshes=2 surfaces=2 textured=2"), report)
+        plan = json.loads(dest.with_name(dest.stem + ".animation-plan.json").read_text())
+        self.assertEqual((plan["schema"], plan["policy"], plan["bake_hz"], plan["glb_sha256"], plan["engine"]),
+                         ("loom.animation-plan/1", "linear-grid-v1", 60, dest.stem, "4.7.2"))
+        self.assertEqual(import_scene(self.path, self.output)[0], dest)
+        strict, _ = import_scene(self.path, self.output, mode="strict")
+        self.assertEqual(json.loads(strict.with_name(strict.stem + ".animation-plan.json").read_text())["bake_hz"], 60)
+
+    def test_animated_import_on_another_godot(self):
+        """The plan is made for the Godot that loads the scene: a stand-in Godot reporting 4.8 (not the pinned 4.7.2)
+        imports an animated GLB in the default mode, planned and engine-default alike, the planned one naming 4.8. A
+        static scene asks no version. No Godot needed."""
+        static = fake_godot(self.root, None)
+        import_scene(self.path, self.output, godot=str(static))
+        godot = fake_godot(self.root, "4.8.stable.official.0123abc")
+        for clip, interpolation, policy in ((("pulse60", 60), "LINEAR", "linear-grid-v1"),
+                                            (("step60", 60), "STEP", "engine-default")):
+            self.animate(clip, interpolation=interpolation)
+            with self.subTest(interpolation):
+                dest, report = import_scene(self.path, self.output, godot=str(godot))
+                self.assertTrue(report.startswith("Imported scene "), report)
+                plan = json.loads(dest.with_name(dest.stem + ".animation-plan.json").read_text())
+                # An engine-default plan holds on any engine and names Loom's pin; no version is read for it.
+                self.assertEqual((plan["policy"], plan["engine"]),
+                                 (policy, "4.8" if policy == "linear-grid-v1" else anim_plan.pinned_engine()))
+                self.assertEqual(fake_plans(self.root)[-1], plan)
+
+    def slow_godot(self, delay):
+        """A stand-in Godot that takes delay seconds (None: 20 s, far past the tests' 2 s wait) to report the import."""
+        path = self.root/"godot-slow"
+        path.write_text("#!%s\nimport time\nDELAY = %r\n" % (sys.executable, delay) + '''
+time.sleep(20 if DELAY is None else DELAY)
+print("Imported scene meshes=2 surfaces=2 textured=2 list_triangles=2 bounds=(-1.0, -1.0, 0.0)..(4.0, 1.0, 0.0)")
+''')
+        path.chmod(0o755)
+        return str(path)
+
+    def test_import_check_waits_for_a_busy_machine(self):
+        """The import check's default wait gives a busy machine's Godot ten minutes, not two; a Godot that is slow
+        but finishes inside the wait is stored. No Godot needed."""
+        self.assertGreaterEqual(inspect.signature(import_scene).parameters["timeout"].default, 600)
+        dest, report = import_scene(self.path, self.output, godot=self.slow_godot(2), timeout=30)
+        self.assertTrue(dest.is_file())
+        self.assertTrue(report.startswith("Imported scene "), report)
+
+    def test_hung_import_check_fails_by_name(self):
+        """A Godot that never finishes fails the import check by name, after the wait, and stores nothing."""
+        start = time.monotonic()
+        with self.assertRaisesRegex(ValueError, r"^import check: Godot did not finish checking the scene within 2 s "
+                                                r"\(it hung or the machine is overloaded\); nothing was stored$"):
+            import_scene(self.path, self.output, godot=self.slow_godot(None), timeout=2)
+        self.assertLess(time.monotonic() - start, 60)
+        self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_animated_import_on_a_godot_with_an_odd_version(self):
+        """A Godot whose --version cannot be read still imports an animated GLB in the default mode, at the engine's
+        own rate (engine-default, the reason recorded); strict mode refuses it before loading. No Godot needed."""
+        for printed in ("4.7.2-custom", "4.7.2.stable\n4.8.stable", ""):
+            godot = str(fake_godot(self.root, printed))
+            for clip, interpolation in ((("pulse60", 60), "LINEAR"), (("step60", 60), "STEP")):
+                self.animate(clip, interpolation=interpolation)
+                with self.subTest(printed=printed, interpolation=interpolation):
+                    dest, report = import_scene(self.path, self.output, godot=godot)
+                    self.assertTrue(report.startswith("Imported scene "), report)
+                    plan = json.loads(dest.with_name(dest.stem + ".animation-plan.json").read_text())
+                    self.assertEqual((plan["policy"], plan["bake_hz"]), ("engine-default", 0))
+            self.animate(("pulse60", 60))
+            with self.assertRaisesRegex(ValueError, "could not read the Godot version"):
+                import_scene(self.path, self.root/"strict", godot=godot, mode="strict")
+
+    @unittest.skipUnless(GODOT, "needs godot on PATH")
+    def test_animated_import_when_the_pin_differs(self):
+        """The Godot on PATH need not be Loom's pin: with the pin read as 4.6.0, an animated GLB still imports, planned
+        for the version that Godot reports."""
+        self.animate(("pulse60", 60))
+        with patch.object(anim_plan, "pinned_engine", return_value="4.6.0"):
+            dest, report = import_scene(self.path, self.output)
+        self.assertTrue(report.startswith("Imported scene meshes=2 surfaces=2 textured=2"), report)
+        plan = json.loads(dest.with_name(dest.stem + ".animation-plan.json").read_text())
+        self.assertEqual((plan["policy"], plan["bake_hz"], plan["engine"]),
+                         ("linear-grid-v1", 60, anim_plan.godot_version(GODOT)))
+
+    def test_unsettled_refused_before_godot_in_strict_mode(self):
+        for clips, interpolation, pattern in (((("pulse60", 60), ("pulse25", 25)), "LINEAR",
+                                               "no bake rate up to 120 Hz .*'pulse25'"),
+                                              ((("step60", 60),), "STEP", "unsupported STEP interpolation in 'step60'")):
+            self.animate(*clips, interpolation=interpolation)
+            with self.subTest(interpolation), self.assertRaisesRegex(ValueError, pattern):
+                import_scene(self.path, self.output, godot="/nonexistent/godot", mode="strict")
+            self.assertFalse(self.output.exists())
+
+    def bad_times(self):
+        """The 60 Hz pulse with its key times out of order (0, 2/60, 1/60): malformed sampler input."""
+        self.animate(("pulse60", 60))
+        data = bytearray((self.folder/"anim.bin").read_bytes())
+        data[:12] = struct.pack("<3f", 0, 2/60, 1/60)
+        (self.folder/"anim.bin").write_bytes(bytes(data))
+
+    def test_malformed_sampler_refused_before_godot_in_strict_mode(self):
+        self.bad_times()
+        with self.assertRaisesRegex(ValueError, "key 2: times must increase strictly"):
+            import_scene(self.path, self.output, godot="/nonexistent/godot", mode="strict")
+        self.assertFalse(self.output.exists())
+
+    @unittest.skipUnless(GODOT, "needs godot on PATH")
+    def test_malformed_sampler_imports_by_default(self):
+        """The default mode refuses nothing that imported before: the scene goes to Godot as it did, with the reason
+        in an engine-default plan."""
+        self.bad_times()
+        dest, report = import_scene(self.path, self.output)
+        self.assertTrue(report.startswith("Imported scene meshes=2 surfaces=2 textured=2"), report)
+        plan = json.loads(dest.with_name(dest.stem + ".animation-plan.json").read_text())
+        self.assertEqual((plan["policy"], plan["bake_hz"]), ("engine-default", 0))
+        self.assertRegex(plan["reasons"][0], "accessor [0-9]+ key 2: times must increase strictly")
+
+    @unittest.skipUnless(GODOT, "needs godot on PATH")
+    def test_unsettled_imports_by_default(self):
+        """A STEP track or keys no bounded rate holds: imported as before, at the engine's rate, with the policy and
+        the reason recorded beside the GLB."""
+        for clips, interpolation, reason in (((("step60", 60),), "STEP", "unsupported STEP interpolation in 'step60'"),
+                                             ((("pulse60", 60), ("pulse25", 25)), "LINEAR",
+                                              "no bake rate up to 120 Hz")):
+            self.animate(*clips, interpolation=interpolation)
+            with self.subTest(interpolation):
+                dest, report = import_scene(self.path, self.output)
+                self.assertTrue(report.startswith("Imported scene meshes=2 surfaces=2 textured=2"), report)
+                plan = json.loads(dest.with_name(dest.stem + ".animation-plan.json").read_text())
+                self.assertEqual((plan["policy"], plan["bake_hz"], plan["glb_sha256"], plan["engine"]),
+                                 ("engine-default", 0, dest.stem, "4.7.2"))
+                self.assertIn(reason, plan["reasons"][0])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(main([str(self.path), "--out", str(self.output), "--godot", GODOT]), 0)
+        self.assertIn("Animation plan: engine-default (no bake rate up to 120 Hz", out.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(main([str(self.path), "--out", str(self.root/"strict"), "--godot", GODOT,
+                                   "--anim-plan", "strict"]), 1)
+        self.assertIn("Import failed: animation plan: no bake rate", err.getvalue())
 
     @unittest.skipUnless(GODOT, "needs godot on PATH")
     def test_parent_transform_and_indices(self):

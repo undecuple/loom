@@ -53,10 +53,44 @@ def vxor(vd, va, vb): return (4 << 26) | (vd << 21) | (va << 16) | (vb << 11) | 
 def lvx(vd, ra, rb): return x_form(31, vd, ra, rb, 103)
 def stvx(vs, ra, rb): return x_form(31, vs, ra, rb, 231)
 def crxor(bt, ba, bb): return (19 << 26) | (bt << 21) | (ba << 16) | (bb << 11) | (193 << 1)
+# Byte and halfword loads and stores, the byte-reversed word forms, and the condition-register moves.
+def lbz(rt, d, ra): return d_form(34, rt, ra, d)
+def stb(rs, d, ra): return d_form(38, rs, ra, d)
+def lhz(rt, d, ra): return d_form(40, rt, ra, d)
+def sth(rs, d, ra): return d_form(44, rs, ra, d)
+def lwbrx(rt, ra, rb): return x_form(31, rt, ra, rb, 534)
+def stwbrx(rs, ra, rb): return x_form(31, rs, ra, rb, 662)
+def mfcr(rt): return x_form(31, rt, 0, 0, 19)
+def mtcrf(fxm, rs): return (31 << 26) | (rs << 21) | ((fxm & 0xFF) << 12) | (144 << 1)
+def cmpw(crf, ra, rb): return (31 << 26) | (crf << 23) | (ra << 16) | (rb << 11)
+def mftb(rt): return (31 << 26) | (rt << 21) | (((268 & 0x1F) << 5 | 268 >> 5) << 11) | (371 << 1)
 
 
-BLR, BCTRL, SC, NOP = 0x4E800020, 0x4E800421, 0x44000002, 0x60000000
+BLR, BCTRL, BCTR, SC, NOP = 0x4E800020, 0x4E800421, 0x4E800420, 0x44000002, 0x60000000
 LR, CTR = 8, 9
+
+
+def mflr(rt): return mfspr(rt, LR)
+def mtlr(rs): return mtspr(LR, rs)
+def mtctr(rs): return mtspr(CTR, rs)
+
+
+def prologue(frame, save_cr=True):
+    """Words of a full prologue: LR to its save slot at 16(r1), CR (through r12) to 8(r1), then `stdu r1,-frame(r1)`.
+    r0 and r12 are left holding LR and CR, as a compiler's prologue leaves them."""
+    words = [mflr(0), std(0, 16, 1)]
+    if save_cr:
+        words += [mfcr(12), stw(12, 8, 1)]
+    return words + [stdu(1, -frame, 1)]
+
+
+def epilogue(frame, restore_cr=True):
+    """The matching epilogue: pop the frame, reload LR (and the saved CR fields 2-4) from the caller's frame header,
+    and return."""
+    words = [addi(1, 1, frame), ld(0, 16, 1), mtlr(0)]
+    if restore_cr:
+        words += [lwz(12, 8, 1), mtcrf(0x38, 12)]
+    return words + [BLR]
 
 
 class Program:

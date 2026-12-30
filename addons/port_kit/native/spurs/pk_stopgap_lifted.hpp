@@ -54,6 +54,7 @@ int pk_sg_run_lifted(const pk_sg_desc* desc, const pk_job_args* args, const pk_j
             st = pk_sg_end(sg);
         }
         if (result) pk_sg_take_result(sg, result);
+        pk_sg_release(sg);
     }
     std::free(escape);
     std::free(sg);
